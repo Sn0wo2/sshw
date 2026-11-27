@@ -1,0 +1,98 @@
+package askpass
+
+import (
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/Sn0wo2/sshw/pkg/utils"
+)
+
+const askpassEnv = "SSHW_INTERNAL_ASKPASS"
+
+type askpassRequest struct {
+	Token  string
+	Prompt string
+}
+
+func Configure(cmd *exec.Cmd, quiet bool, respond func(string) ([]byte, error)) (func(), error) {
+	executable, err := os.Executable()
+	if err != nil {
+		return nil, err
+	}
+	token := rand.Text() + rand.Text()
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		return nil, err
+	}
+	cmd.Args = slices.Insert(cmd.Args, 1, "-oKbdInteractiveAuthentication=no")
+	cmd.Env = append(cmd.Environ(), "SSH_ASKPASS="+executable, "SSH_ASKPASS_REQUIRE=force",
+		askpassEnv+"="+listener.Addr().String()+";"+token)
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
+			var request askpassRequest
+			if json.NewDecoder(io.LimitReader(conn, 8192)).Decode(&request) == nil &&
+				subtle.ConstantTimeCompare([]byte(request.Token), []byte(token)) == 1 {
+				secret, err := respond(request.Prompt)
+				if err != nil {
+					if !quiet {
+						fmt.Fprintln(os.Stderr, "sshw: SSH authentication:", err)
+					}
+				} else if len(secret) != 0 {
+					_ = json.NewEncoder(conn).Encode(secret)
+				}
+				clear(secret)
+			}
+			_ = conn.Close()
+		}
+	}()
+	return func() { _ = listener.Close() }, nil
+}
+
+func Handle(args []string) (bool, error) {
+	endpoint := os.Getenv(askpassEnv)
+	if endpoint == "" {
+		return false, nil
+	}
+	address, token, ok := strings.Cut(endpoint, ";")
+	if !ok || len(args) != 1 || os.Getenv("SSH_ASKPASS_PROMPT") == "confirm" {
+		return true, errors.New("unhandled SSH authentication prompt")
+	}
+	host, _, err := net.SplitHostPort(address)
+	if err != nil || host != "127.0.0.1" {
+		return true, errors.New("invalid authentication endpoint")
+	}
+	conn, err := net.DialTimeout("tcp4", address, 2*time.Second)
+	if err != nil {
+		return true, err
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
+	if err := json.NewEncoder(conn).Encode(askpassRequest{token, args[0]}); err != nil {
+		return true, err
+	}
+	var secret []byte
+	if err := json.NewDecoder(io.LimitReader(conn, 1<<20)).Decode(&secret); err != nil {
+		return true, err
+	}
+	defer clear(secret)
+	if err := (utils.IO{}).WriteAll(os.Stdout, secret); err != nil {
+		return true, err
+	}
+	_, err = fmt.Fprintln(os.Stdout)
+	return true, err
+}
