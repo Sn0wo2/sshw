@@ -7,12 +7,18 @@ import (
 	"sync"
 
 	"github.com/Sn0wo2/sshw/internal/askpass"
+	"github.com/Sn0wo2/sshw/internal/config"
 	"github.com/Sn0wo2/sshw/internal/credential"
 	"github.com/Sn0wo2/sshw/internal/interactive"
 	"github.com/Sn0wo2/sshw/internal/session"
 	"github.com/Sn0wo2/sshw/internal/session/client"
 	"github.com/Sn0wo2/sshw/internal/session/local"
 	"github.com/Sn0wo2/sshw/internal/ssh"
+	"github.com/Sn0wo2/sshw/pkg/plugin"
+	"github.com/Sn0wo2/sshw/plugins/login"
+	"github.com/Sn0wo2/sshw/plugins/prompt"
+	"github.com/Sn0wo2/sshw/plugins/renderer"
+	"github.com/Sn0wo2/sshw/plugins/stats"
 
 	"github.com/spf13/cobra"
 )
@@ -25,7 +31,30 @@ func main() {
 		}
 		return
 	}
-	load := sync.OnceValues(loadPlugins)
+	load := sync.OnceValues(func() (installed, error) {
+		loader := plugin.Loader{
+			login.Definition(),
+			prompt.Definition(),
+			renderer.Definition(),
+			stats.Definition(),
+			{Metadata: plugin.Metadata{ID: "session", Description: "Manage persistent OpenSSH sessions", DefaultOn: true}},
+			{Metadata: plugin.Metadata{ID: "credential", Description: "Manage saved credentials", DefaultOn: true}},
+			{Metadata: plugin.Metadata{ID: "config", Description: "Explain effective OpenSSH configuration", DefaultOn: true}},
+		}
+		cfg, err := config.Load(loader.Defaults())
+		if err != nil {
+			return nil, err
+		}
+		items, err := loader.Load(cfg.Plugin)
+		if err != nil {
+			return nil, err
+		}
+		result := make(installed, len(items))
+		for _, item := range items {
+			result[item.Metadata.ID] = item
+		}
+		return result, nil
+	})
 	if len(args) == 1 && args[0] == local.DaemonFlag {
 		items, err := load()
 		if err == nil {
@@ -149,7 +178,41 @@ Persistent sessions require a POSIX shell on the remote host.`,
 			return items.Require(cmd.Name())
 		}
 	}
-	root.AddCommand(credentials, sessions, configuration, pluginCommand(load))
+	plugins := &cobra.Command{Use: "plugin", Short: "Inspect built-in plugins"}
+	type info struct {
+		plugin.Metadata
+		Enabled bool
+	}
+	for _, operation := range []string{"list", "info"} {
+		usage, validate := operation, cobra.NoArgs
+		if operation == "info" {
+			usage, validate = "info ID", cobra.ExactArgs(1)
+		}
+		plugins.AddCommand(&cobra.Command{
+			Use: usage, Args: validate,
+			RunE: func(cmd *cobra.Command, args []string) error {
+				items, err := load()
+				if err != nil {
+					return err
+				}
+				encoder := json.NewEncoder(cmd.OutOrStdout())
+				encoder.SetIndent("", "  ")
+				if operation == "info" {
+					item, ok := items[args[0]]
+					if !ok {
+						return fmt.Errorf("unknown plugin %q", args[0])
+					}
+					return encoder.Encode(info{item.Metadata, item.Enabled})
+				}
+				list := make(map[string]info, len(items))
+				for id, item := range items {
+					list[id] = info{item.Metadata, item.Enabled}
+				}
+				return encoder.Encode(list)
+			},
+		})
+	}
+	root.AddCommand(credentials, sessions, configuration, plugins)
 	root.AddCommand(&cobra.Command{
 		Use: "ssh-passthrough", Hidden: true, DisableFlagParsing: true,
 		RunE: func(_ *cobra.Command, args []string) error {
