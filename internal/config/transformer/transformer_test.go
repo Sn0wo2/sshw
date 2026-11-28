@@ -222,7 +222,7 @@ Host legacy
 	options := targets[0].Options
 	if !reflect.DeepEqual(options["identityfile"], []string{"~/.ssh/id_ed25519"}) ||
 		!reflect.DeepEqual(options["hostname"], []string{"quoted.invalid"}) ||
-		!reflect.DeepEqual(options["proxycommand"], []string{"ssh -W %h:%p j"}) {
+		!reflect.DeepEqual(options["proxycommand"], []string{`"ssh -W %h:%p j"`}) {
 		t.Fatalf("forms misparsed: %#v", options)
 	}
 }

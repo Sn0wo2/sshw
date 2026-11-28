@@ -34,7 +34,8 @@ type managed struct {
 	host           plugin.Host
 	path           string
 	background     []string
-	done           chan struct{}
+	lifetime       context.Context
+	cancel         context.CancelFunc
 	exit           plugin.Exit
 }
 
@@ -61,12 +62,6 @@ func (args Arguments) Start(size terminal.Size, stdout, stderr io.Writer, quiet 
 	if err != nil {
 		return nil, err
 	}
-	started := false
-	defer func() {
-		if !started {
-			cleanup()
-		}
-	}()
 	background := []string{
 		"-T", "-n", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
 		"-o", "ControlMaster=no", "-o", "ClearAllForwardings=yes",
@@ -75,18 +70,21 @@ func (args Arguments) Start(size terminal.Size, stdout, stderr io.Writer, quiet 
 	if rules.RequiresFreshConnection() {
 		background = append(background, "-o", "ControlPath=none")
 	}
+	lifetime, cancel := context.WithCancel(context.Background())
 	s := &managed{
 		size: size, initialSize: size, host: plugin.Host{Destination: args[0], Hostname: host},
-		path: cmd.Path, background: append(background, "--", args[0]), done: make(chan struct{}),
+		path: cmd.Path, background: append(background, "--", args[0]), lifetime: lifetime, cancel: cancel,
 	}
 	if usePTY {
-		if err := s.startPTY(cmd, size, stdout, rules, cleanup); err != nil {
-			return nil, err
-		}
-	} else if err := s.startPipe(cmd, stdout, stderr, rules, cleanup); err != nil {
+		err = s.startPTY(cmd, size, stdout, rules, cleanup)
+	} else {
+		err = s.startPipe(cmd, stdout, stderr, rules, cleanup)
+	}
+	if err != nil {
+		cancel()
+		cleanup()
 		return nil, err
 	}
-	started = true
 	return s, nil
 }
 
@@ -200,7 +198,7 @@ func (s *managed) finish(code int, err error) {
 	defer s.mu.Unlock()
 	s.exit = plugin.Exit{Code: code, Err: err}
 	s.publish(plugin.Exited)
-	close(s.done)
+	s.cancel()
 }
 
 func (s *managed) Events() (<-chan plugin.Event, func()) {
@@ -209,7 +207,7 @@ func (s *managed) Events() (<-chan plugin.Event, func()) {
 	ch := make(chan plugin.Event, 3)
 	ch <- plugin.Event{Kind: plugin.Started, Size: s.initialSize}
 	select {
-	case <-s.done:
+	case <-s.lifetime.Done():
 		ch <- plugin.Event{Kind: plugin.Exited, Size: s.size, Exit: s.exit}
 		close(ch)
 	default:
@@ -264,7 +262,7 @@ func (s *managed) Resize(size terminal.Size) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	select {
-	case <-s.done:
+	case <-s.lifetime.Done():
 		return os.ErrProcessDone
 	default:
 	}
@@ -289,29 +287,19 @@ func (s *managed) Size() (terminal.Size, error) {
 }
 
 func (s *managed) Host() plugin.Host     { return s.host }
-func (s *managed) Done() <-chan struct{} { return s.done }
-func (s *managed) Wait() plugin.Exit     { <-s.done; return s.exit }
+func (s *managed) Done() <-chan struct{} { return s.lifetime.Done() }
+func (s *managed) Wait() plugin.Exit     { <-s.lifetime.Done(); return s.exit }
 
 func (s *managed) Exec(ctx context.Context, command string) ([]byte, error) {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	select {
-	case <-s.done:
+	if s.lifetime.Err() != nil {
 		return nil, os.ErrProcessDone
-	default:
 	}
 	if command == "" {
 		return nil, errors.New("SSH exec command cannot be empty")
 	}
-	stop := make(chan struct{})
-	defer close(stop)
-	go func() {
-		select {
-		case <-s.done:
-			cancel()
-		case <-stop:
-		}
-	}()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	defer context.AfterFunc(s.lifetime, cancel)()
 	cmd := exec.CommandContext(ctx, s.path, slices.Concat(s.background, []string{command})...)
 	cmd.WaitDelay = time.Second
 	var response execOutput

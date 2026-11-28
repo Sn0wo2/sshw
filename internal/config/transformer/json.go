@@ -58,12 +58,21 @@ func parseJSONTargets(input io.Reader, wrappers []string, source string) (Target
 	}
 	identityFields := []string{"identity_file", "identityFile", "key_path", "keyPath", "privateKeyPath", "private_key", "privateKey"}
 	jumpFields := []string{"proxy_jump", "proxyJump", "jump_host", "jumpHost", "bastion"}
+	if source == "electerm" {
+		identityFields = []string{"privateKeyPath"}
+		jumpFields = nil
+	}
 	var targets Targets
 	taken := map[string]struct{}{}
 	for i, row := range rows {
 		record, ok := row.(map[string]any)
 		if !ok {
 			return nil, fmt.Errorf("json record %d must be an object", i+1)
+		}
+		if source == "electerm" {
+			if kind, ok := record["type"].(string); ok && kind != "" && !strings.EqualFold(kind, "ssh") {
+				continue
+			}
 		}
 		if source == "finalshell" {
 			if kind, ok := record["conection_type"]; ok && kind != float64(100) && kind != "100" {
@@ -93,6 +102,9 @@ func parseJSONTargets(input io.Reader, wrappers []string, source string) (Target
 		}
 		host := field("host", "hostname", "ip", "address", "server")
 		if host == "" {
+			if source == "electerm" {
+				continue
+			}
 			return nil, fmt.Errorf("json record %d has no hostname", i+1)
 		}
 		name := uniqueName(taken, field("name", "label", "alias", "title", "id"), host)
@@ -101,6 +113,9 @@ func parseJSONTargets(input io.Reader, wrappers []string, source string) (Target
 			return nil, fmt.Errorf("json record %d: %w", i+1, err)
 		}
 		for key, keys := range map[string][]string{"identityfile": identityFields, "proxyjump": jumpFields, "proxycommand": {"proxy_command", "proxyCommand"}} {
+			if source == "electerm" && key == "proxycommand" {
+				continue
+			}
 			if value := field(keys...); value != "" {
 				if strings.ContainsFunc(value, unicode.IsControl) || strings.Contains(value, "-----BEGIN ") {
 					return nil, fmt.Errorf("json record %d has invalid %s", i+1, key)
@@ -109,6 +124,9 @@ func parseJSONTargets(input io.Reader, wrappers []string, source string) (Target
 			}
 		}
 		for _, object := range []map[string]any{record, nested} {
+			if source == "electerm" {
+				break
+			}
 			values, ok := object["identity_files"]
 			if !ok {
 				continue
@@ -127,6 +145,36 @@ func parseJSONTargets(input io.Reader, wrappers []string, source string) (Target
 			}
 			break
 		}
+		if source == "" {
+			if raw, exists := record["openssh_options"]; exists {
+				extra, ok := raw.(map[string]any)
+				if !ok {
+					return nil, fmt.Errorf("json record %d openssh_options must be an object", i+1)
+				}
+				for key, rawValues := range extra {
+					if !validSSHOption(key) {
+						return nil, fmt.Errorf("json record %d invalid openssh_options key %q", i+1, key)
+					}
+					values, ok := rawValues.([]any)
+					if !ok {
+						return nil, fmt.Errorf("json record %d openssh_options.%s must be an array", i+1, key)
+					}
+					delete(options, key)
+					for _, rawValue := range values {
+						value, ok := rawValue.(string)
+						if !ok || strings.TrimSpace(value) == "" || strings.ContainsAny(value, "\r\n\x00") || strings.Contains(value, "-----BEGIN ") {
+							return nil, fmt.Errorf("json record %d has invalid openssh_options.%s value", i+1, key)
+						}
+						if key == "port" {
+							if port, err := strconv.ParseUint(value, 10, 16); err != nil || port == 0 {
+								return nil, fmt.Errorf("json record %d has invalid openssh_options.port value", i+1)
+							}
+						}
+						options[key] = append(options[key], value)
+					}
+				}
+			}
+		}
 		taken[name] = struct{}{}
 		targets = append(targets, Target{Name: name, Options: options})
 	}
@@ -135,14 +183,15 @@ func parseJSONTargets(input io.Reader, wrappers []string, source string) (Target
 
 func MarshalJSON(targets Targets) ([]byte, error) {
 	type host struct {
-		Name          string   `json:"name"`
-		Host          string   `json:"host"`
-		User          string   `json:"user,omitempty"`
-		Port          any      `json:"port,omitempty"`
-		IdentityFile  string   `json:"identity_file,omitempty"`
-		IdentityFiles []string `json:"identity_files,omitempty"`
-		ProxyJump     string   `json:"proxy_jump,omitempty"`
-		ProxyCommand  string   `json:"proxy_command,omitempty"`
+		Name           string              `json:"name"`
+		Host           string              `json:"host"`
+		User           string              `json:"user,omitempty"`
+		Port           any                 `json:"port,omitempty"`
+		IdentityFile   string              `json:"identity_file,omitempty"`
+		IdentityFiles  []string            `json:"identity_files,omitempty"`
+		ProxyJump      string              `json:"proxy_jump,omitempty"`
+		ProxyCommand   string              `json:"proxy_command,omitempty"`
+		OpenSSHOptions map[string][]string `json:"openssh_options,omitempty"`
 	}
 	document := struct {
 		Hosts []host `json:"hosts"`
@@ -170,6 +219,25 @@ func MarshalJSON(targets Targets) ([]byte, error) {
 				item.Port = n
 			} else {
 				item.Port = port
+			}
+		}
+		if len(target.Options["hostname"]) == 0 {
+			item.OpenSSHOptions = map[string][]string{"hostname": {}}
+		}
+		for key, values := range target.Options {
+			if _, core := opensshKeywords[key]; !core || len(values) > 1 && key != "identityfile" {
+				if !validSSHOption(key) {
+					return nil, fmt.Errorf("target %q has invalid OpenSSH option %q", target.Name, key)
+				}
+				for _, value := range values {
+					if strings.TrimSpace(value) == "" || strings.ContainsAny(value, "\r\n\x00") || strings.Contains(value, "-----BEGIN ") {
+						return nil, fmt.Errorf("target %q has invalid %s value", target.Name, key)
+					}
+				}
+				if item.OpenSSHOptions == nil {
+					item.OpenSSHOptions = make(map[string][]string)
+				}
+				item.OpenSSHOptions[key] = values
 			}
 		}
 		document.Hosts = append(document.Hosts, item)

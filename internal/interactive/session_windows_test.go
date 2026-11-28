@@ -54,7 +54,7 @@ func TestMain(m *testing.M) {
 
 func fixtureMain(m *testing.M) int {
 	dir, err := os.MkdirTemp("", "sshw-reattach-")
-	if err == nil && len(filepath.Join(dir, "home", ".ssh", "sshw", "daemon.sock")) > 100 {
+	if err == nil && len(filepath.Join(dir, "home", ".ssh", "sshw", "daemon-v2.sock")) > 103 {
 		_ = os.RemoveAll(dir)
 		err = fmt.Errorf("temp path %s is too long for a session socket", dir)
 	}
@@ -339,6 +339,11 @@ func startInteractiveEnv(t *testing.T, env []string, args ...string) *interactiv
 	t.Helper()
 	cmd := exec.Command(sshwPath, args...)
 	cmd.Env = env
+	return startInteractiveCommand(t, cmd)
+}
+
+func startInteractiveCommand(t *testing.T, cmd *exec.Cmd) *interactiveRun {
+	t.Helper()
 	term, err := terminal.Start(cmd, terminal.Size{Width: 110, Height: 32})
 	if err != nil {
 		t.Fatalf("start sshw: %v", err)
@@ -407,9 +412,7 @@ func (r *interactiveRun) waitForQuiet(t *testing.T, substr string, timeout time.
 
 func startAttachedEnv(t *testing.T, env []string, args ...string) *interactiveRun {
 	t.Helper()
-	run := startInteractiveEnv(t, env, args...)
-	run.waitFor(t, "detaches", 30*time.Second)
-	return run
+	return startInteractiveEnv(t, env, args...)
 }
 
 func (r *interactiveRun) exitCode(t *testing.T, timeout time.Duration) int {
@@ -510,11 +513,7 @@ func TestWindowsInteractiveReattach(t *testing.T) {
 	value := rand.Text()
 	first.send(t, "export FV="+value+"\r")
 	first.waitFor(t, "FIXTURE-SET:FV", 15*time.Second)
-	first.send(t, "\x1d")
-	if code := first.exitCode(t, 15*time.Second); code != 0 {
-		t.Fatalf("first invocation exited with %d, want 0", code)
-	}
-	waitSessionStatus(t, id, "running")
+	waitSessionStatus(t, id, "attached")
 	list, err := runSSHW(t, "session", "list")
 	if err != nil {
 		t.Fatalf("session list: %v", err)
@@ -539,6 +538,7 @@ func TestWindowsInteractiveReattach(t *testing.T) {
 	second := startAttachedEnv(t, childEnv(), host)
 	second.send(t, "echo $FV\r")
 	second.waitFor(t, "FIXTURE:FV="+value, 15*time.Second)
+	first.waitFor(t, "FIXTURE:FV="+value, 15*time.Second)
 	second.send(t, "exit\r")
 	if code := second.exitCode(t, 15*time.Second); code != 0 {
 		t.Fatalf("second invocation exited with %d, want 0", code)
@@ -558,11 +558,7 @@ func TestWindowsInteractiveReattach(t *testing.T) {
 	optFirst := startAttachedEnv(t, childEnv(), "-p", "2222", host)
 	optFirst.send(t, "export GZ="+optionValue+"\r")
 	optFirst.waitFor(t, "FIXTURE-SET:GZ", 15*time.Second)
-	optFirst.send(t, "\x1d")
-	if code := optFirst.exitCode(t, 15*time.Second); code != 0 {
-		t.Fatalf("option invocation exited with %d, want 0", code)
-	}
-	waitSessionStatus(t, optionID, "running")
+	waitSessionStatus(t, optionID, "attached")
 
 	optSecond := startAttachedEnv(t, childEnv(), "-p", "2222", host)
 	optSecond.send(t, "echo $GZ\r")
@@ -785,6 +781,11 @@ func TestWindowsStockSSHReattach(t *testing.T) {
 	}
 	writeFixtureConfig(t)
 	sshHome := filepath.Join(fixtureDir, "home", ".ssh")
+	legacy, err := net.ListenUnix("unix", &net.UnixAddr{Name: filepath.Join(sshHome, "sshw", "daemon.sock"), Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer legacy.Close()
 	if err := os.MkdirAll(sshHome, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -811,24 +812,52 @@ func TestWindowsStockSSHReattach(t *testing.T) {
 		_, _ = runSSHWTimeout(10*time.Second, "session", "close", id)
 	})
 
-	first := startAttachedEnv(t, env, args...)
-	first.waitFor(t, "detaches", 30*time.Second)
+	localShell := exec.Command("cmd.exe", "/d", "/q")
 	value := rand.Text()
+	localPrompt := "LOCAL-PROMPT-" + value
+	setCheck, printCheck := "set SSHW_LOCAL_CHECK="+value, "echo LOCAL-%SSHW_LOCAL_CHECK%"
+	if fish := os.Getenv("SSHW_TEST_FISH"); fish != "" {
+		localShell = exec.Command(fish, "--no-config", "-i", "-C", "function fish_prompt; printf '%s' "+localPrompt+"; end")
+		setCheck, printCheck = "set SSHW_LOCAL_CHECK "+value, "echo LOCAL-$SSHW_LOCAL_CHECK"
+	}
+	localShell.Env = append(slices.Clone(env), "PROMPT="+localPrompt+"$G")
+	if os.Getenv("SSHW_TEST_FISH") != "" {
+		localShell.Env = append(localShell.Env, "MSYSTEM=MSYS")
+	} else {
+		localShell.Env = append(localShell.Env, "MSYSTEM=")
+	}
+	first := startInteractiveCommand(t, localShell)
+	first.waitFor(t, localPrompt, 15*time.Second)
+	line := `"` + filepath.ToSlash(sshwPath) + `"`
+	for _, arg := range args {
+		line += ` "` + arg + `"`
+	}
+	first.send(t, line+"\r")
 	first.send(t, "export SV="+value+"\r")
 	first.waitFor(t, "FIXTURE-SET:SV", 15*time.Second)
-	first.send(t, "\x1d")
-	if code := first.exitCode(t, 15*time.Second); code != 0 {
-		t.Fatalf("stock first invocation exited with %d, want 0", code)
-	}
 
 	second := startAttachedEnv(t, env, args...)
-	second.waitFor(t, "detaches", 30*time.Second)
 	second.send(t, "echo $SV\r")
 	second.waitFor(t, "FIXTURE:SV="+value, 15*time.Second)
-	second.send(t, "exit\r")
-	if code := second.exitCode(t, 15*time.Second); code != 0 {
-		t.Fatalf("stock reattach invocation exited with %d, want 0", code)
+	first.waitFor(t, "FIXTURE:SV="+value, 15*time.Second)
+	first.mu.Lock()
+	first.out.Reset()
+	first.mu.Unlock()
+	if os.Getenv("SSHW_TEST_FISH") != "" {
+		first.send(t, "\x1b\x04")
+	} else {
+		first.send(t, "\x1b[68;32;4;1;10;1_")
 	}
+	first.waitFor(t, localPrompt, 15*time.Second)
+	first.send(t, setCheck+"\r")
+	first.send(t, printCheck+"\r")
+	first.waitFor(t, "LOCAL-"+value, 15*time.Second)
+	first.send(t, "exit\r")
+	if code := first.exitCode(t, 15*time.Second); code != 0 {
+		t.Fatalf("local shortcut exited with %d, want 0", code)
+	}
+	second.send(t, "export AFTER="+value+"\r")
+	second.waitFor(t, "FIXTURE-SET:AFTER", 15*time.Second)
 
 	accepts, shells, execs, tags := server.snapshot()
 	if accepts != 1 {
@@ -839,5 +868,39 @@ func TestWindowsStockSSHReattach(t *testing.T) {
 	}
 	if execs != 0 || tags != 0 {
 		t.Fatalf("stock ssh exec attempts = execs:%d tags:%d, want 0", execs, tags)
+	}
+	if err := second.term.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	second.exitCode(t, 15*time.Second)
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		out, err := runSSHW(t, "session", "list")
+		if err == nil && !strings.Contains(out, id) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("last client disconnected but session still exists: %s (%v)", out, err)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	third := startAttachedEnv(t, env, args...)
+	third.send(t, "echo $SV\r")
+	third.waitFor(t, "FIXTURE:SV=", 15*time.Second)
+	third.send(t, "exit\r")
+	if code := third.exitCode(t, 15*time.Second); code != 0 {
+		t.Fatalf("fresh invocation exited with %d, want 0", code)
+	}
+	if accepts, shells, _, _ := server.snapshot(); accepts != 2 || shells != 2 {
+		t.Fatalf("last client disconnect did not force a new shell: TCP=%d shell=%d", accepts, shells)
+	}
+	if err := legacy.SetDeadline(time.Now().Add(50 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	if conn, err := legacy.AcceptUnix(); err == nil {
+		conn.Close()
+		t.Fatal("new client connected to the old daemon socket")
+	} else if !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatal(err)
 	}
 }

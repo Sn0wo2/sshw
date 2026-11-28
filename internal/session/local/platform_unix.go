@@ -11,6 +11,8 @@ import (
 	"syscall"
 )
 
+const daemonName = "daemon"
+
 func sessionDir() (string, error) {
 	return filepath.Join("/tmp", "sshw-"+strconv.Itoa(os.Geteuid())), nil
 }

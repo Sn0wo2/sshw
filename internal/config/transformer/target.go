@@ -2,6 +2,7 @@ package transformer
 
 import (
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"unicode"
@@ -16,8 +17,24 @@ type Target struct {
 // Targets keeps targets in document order.
 type Targets []Target
 
-// uniqueName collapses whitespace into dashes and appends -2, -3, ... to stay
-// distinct from names already taken; an empty name falls back to fallback.
+func (target Target) siteFields() (string, string, uint64, error) {
+	host, user, port := first(target.Options, "hostname"), first(target.Options, "user"), first(target.Options, "port")
+	if host == "" {
+		host = target.Name
+	}
+	if port == "" {
+		port = "22"
+	}
+	number, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || number == 0 {
+		return "", "", 0, fmt.Errorf("invalid port for %q", target.Name)
+	}
+	if strings.ContainsFunc(host, unicode.IsControl) || strings.ContainsFunc(user, unicode.IsControl) {
+		return "", "", 0, fmt.Errorf("invalid hostname or username for %q", target.Name)
+	}
+	return host, user, number, nil
+}
+
 func uniqueName(taken map[string]struct{}, name, fallback string) string {
 	alias := strings.Join(strings.Fields(name), "-")
 	if alias == "" {
@@ -32,13 +49,10 @@ func uniqueName(taken map[string]struct{}, name, fallback string) string {
 	}
 }
 
-// representable reports whether a name can stand for a single host in JSON and
-// Tabby output; wildcard and negation patterns cannot.
 func representable(name string) bool {
 	return !strings.ContainsAny(name, "*?") && !strings.HasPrefix(name, "!")
 }
 
-// first returns the first value of an option or an empty string.
 func first(options map[string][]string, key string) string {
 	if values := options[key]; len(values) != 0 {
 		return values[0]
@@ -46,7 +60,6 @@ func first(options map[string][]string, key string) string {
 	return ""
 }
 
-// targetOptions validates and maps the common host, user and port fields.
 func targetOptions(host, user, port string) (map[string][]string, error) {
 	options := map[string][]string{"hostname": {host}}
 	if port != "" && port != "0" {

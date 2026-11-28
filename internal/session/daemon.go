@@ -2,6 +2,7 @@ package session
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -150,22 +151,43 @@ func (d *daemon) handle(conn net.Conn) {
 		reply.send(nil, 1, err)
 		return
 	}
+	if request.Operation == "join" {
+		defer func() {
+			d.mu.Lock()
+			s.clients--
+			last := s.clients == 0
+			if last && d.sessions[request.ID] == s {
+				delete(d.sessions, request.ID)
+			}
+			d.mu.Unlock()
+			if last {
+				_ = d.close(s, request.ID)
+			}
+		}()
+	}
 	d.dispatch(s, request, scanner, reply)
 }
 
 func (d *daemon) session(request protocol.Request) (*session, error) {
-	plain := request.Operation == "open" && request.Plain
+	shared := request.Operation == "join"
+	plain := shared || request.Operation == "open" && request.Plain
 	d.mu.Lock()
 	s := d.sessions[request.ID]
+	if s != nil && shared && s.shared {
+		s.clients++
+	}
 	d.mu.Unlock()
 	if s != nil {
+		if shared && !s.shared || request.Operation == "attach" && s.shared {
+			return nil, errors.New("session uses a different attachment mode")
+		}
 		if request.Operation == "open" && s.plain != plain {
 			logging.Logger.Warn("session shell mode mismatch", caelum.Field{Key: "id", Value: request.ID}, caelum.Field{Key: "plain", Value: s.plain})
 			return nil, errors.New("session ID belongs to a session with a different shell mode")
 		}
 		return s, nil
 	}
-	if request.Operation != "open" && request.Operation != "exec" {
+	if request.Operation != "open" && request.Operation != "exec" && !shared {
 		return nil, fmt.Errorf("%s: session %q not found", request.Operation, request.ID)
 	}
 	if !filepath.IsAbs(request.Dir) {
@@ -182,6 +204,12 @@ func (d *daemon) session(request protocol.Request) (*session, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if s := d.sessions[request.ID]; s != nil {
+		if shared && !s.shared {
+			return nil, errors.New("session uses a different attachment mode")
+		}
+		if shared {
+			s.clients++
+		}
 		if request.Operation == "open" && s.plain != plain {
 			logging.Logger.Warn("session shell mode mismatch", caelum.Field{Key: "id", Value: request.ID}, caelum.Field{Key: "plain", Value: s.plain})
 			return nil, errors.New("session ID belongs to a session with a different shell mode")
@@ -193,6 +221,10 @@ func (d *daemon) session(request protocol.Request) (*session, error) {
 		return nil, fmt.Errorf("start OpenSSH session %q (plain shell: %t): %w", request.ID, plain, err)
 	}
 	d.sessions[request.ID] = s
+	s.shared = shared
+	if shared {
+		s.clients = 1
+	}
 	logging.Logger.Info("session opened", caelum.Field{Key: "id", Value: request.ID}, caelum.Field{Key: "plain", Value: plain})
 	go func() {
 		<-s.finished
@@ -202,7 +234,7 @@ func (d *daemon) session(request protocol.Request) (*session, error) {
 		} else {
 			logging.Logger.Info("session finished", caelum.Field{Key: "id", Value: request.ID}, caelum.Field{Key: "code", Value: code})
 		}
-		time.AfterFunc(30*time.Second, func() {
+		remove := func() {
 			d.mu.Lock()
 			defer d.mu.Unlock()
 			if d.sessions[request.ID] == s {
@@ -210,7 +242,12 @@ func (d *daemon) session(request protocol.Request) (*session, error) {
 				logging.Logger.Info("session removed", caelum.Field{Key: "id", Value: request.ID})
 			}
 			d.stopIfIdle()
-		})
+		}
+		if shared {
+			remove()
+		} else {
+			time.AfterFunc(30*time.Second, remove)
+		}
 	}()
 	return s, nil
 }
@@ -228,7 +265,7 @@ func (d *daemon) list(jsonOutput bool, reply responder) {
 		case <-s.finished:
 			status = "finished"
 		default:
-			if d.attached[s] {
+			if s.clients > 0 || d.attached[s] {
 				status = "attached"
 			}
 		}
@@ -262,7 +299,7 @@ func (d *daemon) dispatch(s *session, request protocol.Request, scanner *bufio.S
 		d.read(s, reply)
 	case "exec":
 		d.exec(s, request.Command, reply)
-	case "attach":
+	case "attach", "join":
 		d.attach(s, request, scanner, reply)
 	default:
 		reply.send(nil, 1, errors.New("unknown session operation"))
@@ -320,21 +357,21 @@ func (d *daemon) exec(s *session, command string, reply responder) {
 }
 
 func (d *daemon) attach(s *session, request protocol.Request, scanner *bufio.Scanner, reply responder) {
-	if !s.control.TryLock() {
-		reply.send(nil, 1, errSessionBusy)
-		return
-	}
-	defer s.control.Unlock()
-	d.mu.Lock()
-	d.attached[s] = true
-	d.mu.Unlock()
-	logging.Logger.Info("session attached", caelum.Field{Key: "id", Value: request.ID})
-	defer func() {
-		logging.Logger.Info("session detached", caelum.Field{Key: "id", Value: request.ID})
+	if !s.shared {
+		if !s.control.TryLock() {
+			reply.send(nil, 1, errSessionBusy)
+			return
+		}
+		defer s.control.Unlock()
 		d.mu.Lock()
-		delete(d.attached, s)
+		d.attached[s] = true
 		d.mu.Unlock()
-	}()
+		defer func() {
+			d.mu.Lock()
+			delete(d.attached, s)
+			d.mu.Unlock()
+		}()
+	}
 	_ = s.terminal.Resize(request.Size.Width, request.Size.Height)
 	done := make(chan struct{})
 	go func() {
@@ -357,16 +394,24 @@ func (d *daemon) attach(s *session, request protocol.Request, scanner *bufio.Sca
 		_ = reply.conn.Close()
 		<-done
 	}()
+	var cursor int64
 	for {
 		s.mu.Lock()
 		changed := s.changed
+		if !s.shared {
+			cursor = s.cursor
+		}
+		p := bytes.Clone(s.history[max(0, cursor-s.base):])
+		cursor = s.base + int64(len(s.history))
+		closed := s.closed
 		s.mu.Unlock()
-		p, offset, closed := s.output()
 		if len(p) > 0 {
 			if reply.stream(p) != nil {
 				return
 			}
-			s.commitOutput(offset)
+			if !s.shared {
+				s.commitOutput(cursor)
+			}
 		}
 		if closed {
 			code, err := s.status()

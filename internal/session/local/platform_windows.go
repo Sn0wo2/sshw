@@ -11,6 +11,8 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+const daemonName = "daemon-v2"
+
 func sessionDir() (string, error) {
 	return config.Directory()
 }

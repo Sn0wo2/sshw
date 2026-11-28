@@ -91,6 +91,11 @@ func EnableOutput() func() {
 	if windows.GetConsoleMode(handle, &mode) != nil {
 		return func() {}
 	}
-	_ = windows.SetConsoleMode(handle, mode|windows.ENABLE_VIRTUAL_TERMINAL_PROCESSING)
-	return func() { _ = windows.SetConsoleMode(handle, mode) }
+	if windows.SetConsoleMode(handle, mode|windows.ENABLE_VIRTUAL_TERMINAL_PROCESSING) != nil {
+		return func() {}
+	}
+	return func() {
+		_, _ = os.Stdout.WriteString("\x1b[?9001l\x1b[?1004l")
+		_ = windows.SetConsoleMode(handle, mode)
+	}
 }

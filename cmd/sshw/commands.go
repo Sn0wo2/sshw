@@ -19,16 +19,16 @@ import (
 func newRoot(load func() (application, error), quiet bool, code *int) *cobra.Command {
 	root := &cobra.Command{
 		Use:          "sshw [-q|--quiet] [ssh arguments...]",
-		Short:        "Run OpenSSH with optional credentials and persistent sessions",
+		Short:        "Run OpenSSH with optional credentials and shared terminals",
 		SilenceUsage: true, SilenceErrors: true,
 		CompletionOptions: cobra.CompletionOptions{DisableDefaultCmd: true},
 		Long: `OpenSSH reads its own SSH configuration. sshw plugin settings live in
 ~/.ssh/sshw/config.toml or ~/.ssh/sshw/config.json (TOML takes precedence).
 
-On Windows, repeating an interactive invocation reattaches to the same
-shell. Press Ctrl-] to detach without closing it. Reattached shells do not
-run background commands or Stats. Explicit session open/exec requires a
-POSIX shell on the remote host.
+On Windows, simultaneous interactive invocations with the same SSH arguments
+share one shell while clients remain connected. Shared shells do not run
+background commands or Stats. Explicit session open/exec requires a POSIX
+shell on the remote host.
 
 Credential automation trusts matched prompts; enable it only for trusted hosts.`,
 		Run: func(cmd *cobra.Command, _ []string) { _ = cmd.Help() },
@@ -102,7 +102,9 @@ Credential automation trusts matched prompts; enable it only for trusted hosts.`
 This command does not load or modify runtime configuration.
 
 Formats: csv, json, openssh, tabby, putty, kitty, winscp, winscp-reg,
-termius (host-list JSON), finalshell (connection JSON).
+termius, finalshell, electerm, windterm, xshell, securecrt, mobaxterm (INI/.mxtsessions).
+Remote Desktop Manager: rdm (XML) and rdm-json.
+Termius output is an OpenSSH config for Termius's SSH config importer.
 Passwords and private key contents are not transferred. OpenSSH input
 supports static Host blocks, not Include or Match.`,
 		Example:           "  sshw config convert tabby openssh profiles.yaml > ssh_config",
@@ -127,11 +129,12 @@ supports static Host blocks, not Include or Match.`,
 			}
 			input := cmd.InOrStdin()
 			if file != "" && file != "-" {
-				data, err := os.ReadFile(file)
+				sourceFile, err := os.Open(file)
 				if err != nil {
 					return err
 				}
-				input = bytes.NewReader(data)
+				defer sourceFile.Close()
+				input = sourceFile
 			}
 			targets, err := source.Parse(input)
 			if err != nil {

@@ -74,7 +74,10 @@ func ParseOpenSSH(input io.Reader) (Targets, error) {
 			if len(pending) == 0 {
 				return nil, fmt.Errorf("openssh line %d: options outside a Host block are not supported", number+1)
 			}
-			if err := apply(keyword, unquote(args)); err != nil {
+			if key := strings.ToLower(keyword); key != "proxycommand" && opensshKeywords[key] != "" {
+				args = unquote(args)
+			}
+			if err := apply(keyword, args); err != nil {
 				return nil, fmt.Errorf("openssh line %d: %w", number+1, err)
 			}
 		}
@@ -130,19 +133,40 @@ func MarshalOpenSSH(targets Targets) ([]byte, error) {
 		})
 		for _, key := range keys {
 			for _, value := range target.Options[key] {
-				quoted, err := quoteSSH(value)
-				if err != nil {
-					return nil, fmt.Errorf("target %q: %w", target.Name, err)
+				if strings.ContainsAny(value, "\r\n\x00") {
+					return nil, fmt.Errorf("target %q: invalid %s value", target.Name, key)
 				}
-				keyword := opensshKeywords[key]
-				if keyword == "" {
+				keyword, core := opensshKeywords[key]
+				if !core {
+					if !validSSHOption(key) {
+						return nil, fmt.Errorf("target %q has invalid OpenSSH option %q", target.Name, key)
+					}
 					keyword = key
+				} else if key != "proxycommand" {
+					quoted, err := quoteSSH(value)
+					if err != nil {
+						return nil, fmt.Errorf("target %q: %w", target.Name, err)
+					}
+					value = quoted
 				}
-				builder.WriteString("  " + keyword + " " + quoted + "\n")
+				builder.WriteString("  " + keyword + " " + value + "\n")
 			}
 		}
 	}
 	return []byte(builder.String()), nil
+}
+
+func validSSHOption(key string) bool {
+	switch key {
+	case "", "host", "match", "include":
+		return false
+	}
+	for _, c := range key {
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') {
+			return false
+		}
+	}
+	return true
 }
 
 func rank(key string) int {

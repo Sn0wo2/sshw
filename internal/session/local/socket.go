@@ -18,7 +18,7 @@ func SocketPath() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	socket := filepath.Join(dir, "daemon.sock")
+	socket := filepath.Join(dir, daemonName+".sock")
 	if len(socket) > 103 {
 		return "", fmt.Errorf("session socket path exceeds 103 bytes: %s", socket)
 	}
@@ -36,7 +36,7 @@ func LockPath() (string, error) {
 	if err := prepareSessionDir(dir); err != nil {
 		return "", err
 	}
-	return filepath.Join(dir, "daemon.lock"), nil
+	return filepath.Join(dir, daemonName+".lock"), nil
 }
 
 func prepareSessionDir(dir string) error {

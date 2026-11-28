@@ -1,6 +1,7 @@
 package ssh
 
 import (
+	"context"
 	"testing"
 
 	"github.com/Sn0wo2/sshw/pkg/plugin"
@@ -9,8 +10,9 @@ import (
 
 func TestSessionEventOrder(t *testing.T) {
 	start := terminal.Size{Width: 80, Height: 24}
+	lifetime, cancel := context.WithCancel(t.Context())
 	s := managed{
-		initialSize: start, size: start, done: make(chan struct{}),
+		initialSize: start, size: start, lifetime: lifetime, cancel: cancel,
 		pty: &terminal.Terminal{Resize: func(int, int) error { return nil }},
 	}
 	events, unsubscribe := s.Events()

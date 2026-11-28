@@ -42,7 +42,7 @@ func run(args []string) int {
 		prompt.Definition(),
 		renderer.Definition(),
 		stats.Definition(),
-		{Metadata: plugin.Metadata{ID: "session", Description: "Manage persistent OpenSSH sessions", DefaultOn: true}},
+		{Metadata: plugin.Metadata{ID: "session", Description: "Manage persistent OpenSSH sessions", DefaultOn: true}, Defaults: map[string]any{"DetachKey": "Ctrl+Alt+D"}},
 		{Metadata: plugin.Metadata{ID: "credential", Description: "Manage saved credentials", DefaultOn: true}},
 		{Metadata: plugin.Metadata{ID: "config", Description: "Explain effective OpenSSH configuration", DefaultOn: true}},
 	}

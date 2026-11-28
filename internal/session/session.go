@@ -73,6 +73,8 @@ type session struct {
 	changed  chan struct{}
 	finished chan struct{}
 	plain    bool
+	shared   bool
+	clients  int
 	history  []byte
 	capture  *commandOutput
 	base     int64

@@ -6,7 +6,6 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-	"unicode"
 	"unicode/utf8"
 
 	"golang.org/x/text/encoding/charmap"
@@ -18,24 +17,32 @@ type sitesFormat struct {
 	registryOutput       bool
 }
 
-func (f sitesFormat) Parse(input io.Reader) (Targets, error) {
+func readSiteText(input io.Reader) (string, error) {
 	data, err := io.ReadAll(input)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 	switch {
 	case strings.HasPrefix(string(data), "\xff\xfe"), strings.HasPrefix(string(data), "\xfe\xff"):
 		if len(data)%2 != 0 {
-			return nil, fmt.Errorf("truncated UTF-16 %s export", f.source)
+			return "", fmt.Errorf("truncated UTF-16 input")
 		}
 		data, err = textunicode.UTF16(textunicode.LittleEndian, textunicode.ExpectBOM).NewDecoder().Bytes(data)
 	case !utf8.Valid(data):
 		data, err = charmap.Windows1252.NewDecoder().Bytes(data)
 	}
 	if err != nil {
+		return "", err
+	}
+	return strings.TrimPrefix(string(data), "\ufeff"), nil
+}
+
+func (f sitesFormat) Parse(input io.Reader) (Targets, error) {
+	text, err := readSiteText(input)
+	if err != nil {
 		return nil, err
 	}
-	text := strings.TrimSpace(strings.TrimPrefix(string(data), "\ufeff"))
+	text = strings.TrimSpace(text)
 	reg := strings.HasPrefix(text, "Windows Registry Editor Version ") || strings.HasPrefix(text, "REGEDIT4")
 	root := `Sessions\`
 	if reg {
@@ -97,16 +104,24 @@ func (f sitesFormat) Parse(input io.Reader) (Targets, error) {
 		if host == "" || strings.EqualFold(entry.name, "Default Settings") {
 			continue
 		}
+		port := entry.fields["portnumber"]
 		if f.source == "winscp" {
 			switch entry.fields["fsprotocol"] {
 			case "", "0", "1", "2":
 			default:
 				continue
 			}
-		} else if !strings.EqualFold(entry.fields["protocol"], "ssh") {
-			continue
+		} else {
+			protocol := entry.fields["protocol"]
+			switch {
+			case f.source == "kitty" && (protocol == "" || protocol == "default"):
+				port = "22"
+			case strings.EqualFold(protocol, "ssh"):
+			default:
+				continue
+			}
 		}
-		options, err := targetOptions(host, entry.fields["username"], entry.fields["portnumber"])
+		options, err := targetOptions(host, entry.fields["username"], port)
 		if err != nil {
 			return nil, fmt.Errorf("%s site %q: %w", f.source, entry.name, err)
 		}
@@ -129,20 +144,9 @@ func (f sitesFormat) Marshal(targets Targets) ([]byte, error) {
 		if !representable(target.Name) {
 			continue
 		}
-		host, user, port := first(target.Options, "hostname"), first(target.Options, "user"), first(target.Options, "port")
-		if host == "" {
-			host = target.Name
-		}
-		if strings.ContainsFunc(host, unicode.IsControl) || strings.ContainsFunc(user, unicode.IsControl) {
-			return nil, fmt.Errorf("%s site %q contains invalid hostname or username", f.source, target.Name)
-		}
-		number := uint64(22)
-		if port != "" {
-			var err error
-			number, err = strconv.ParseUint(port, 10, 16)
-			if err != nil || number == 0 {
-				return nil, fmt.Errorf("%s site %q has invalid port", f.source, target.Name)
-			}
+		host, user, number, err := target.siteFields()
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", f.source, err)
 		}
 		name := strings.ReplaceAll(strings.ReplaceAll(url.PathEscape(target.Name), "[", "%5B"), "]", "%5D")
 		fmt.Fprintf(&output, "[%s%s]\r\n", root, name)
