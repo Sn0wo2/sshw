@@ -4,15 +4,14 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net"
 	"os"
 	"sync"
 
+	"github.com/Sn0wo2/sshw/internal/logging"
 	"github.com/Sn0wo2/sshw/internal/session/local"
 	"github.com/Sn0wo2/sshw/internal/session/protocol"
 	"github.com/Sn0wo2/sshw/pkg/terminal"
-	"github.com/Sn0wo2/sshw/pkg/utils"
 )
 
 type Command struct {
@@ -67,7 +66,7 @@ func (cmd Command) Run() (int, error) {
 	}
 	if request.Operation == "attach" {
 		if !cmd.Quiet {
-			fmt.Fprintln(os.Stderr, "sshw: Ctrl-] detaches")
+			logging.Logger.Info("Ctrl-] detaches")
 		}
 		var mu sync.Mutex
 		send := func(r protocol.Request) error {
@@ -100,7 +99,7 @@ func (cmd Command) Run() (int, error) {
 			}
 			return 1, err
 		}
-		if err := (utils.IO{}).WriteAll(os.Stdout, reply.Output); err != nil {
+		if _, err := os.Stdout.Write(reply.Output); err != nil {
 			return 1, err
 		}
 		if reply.Done {

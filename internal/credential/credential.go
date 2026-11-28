@@ -10,7 +10,7 @@ import (
 	"slices"
 	"time"
 
-	"github.com/Sn0wo2/sshw/internal/config"
+	"github.com/Sn0wo2/sshw/pkg/utils"
 
 	"github.com/zalando/go-keyring"
 	"golang.org/x/term"
@@ -18,25 +18,9 @@ import (
 
 type Store []string
 
-func Command(operation, name string, quiet bool) error {
+func (s Store) Set(name string, quiet bool) error {
 	if name == "" {
 		return errors.New("credential name cannot be empty")
-	}
-	cfg, err := config.Load(nil)
-	if err != nil {
-		return err
-	}
-	store := Store(cfg.CredentialCommand)
-	if operation == "delete" {
-		if len(store) == 0 {
-			err := keyring.Delete("sshw", name)
-			if errors.Is(err, keyring.ErrNotFound) {
-				return nil
-			}
-			return err
-		}
-		_, err := store.run("delete", name, nil)
-		return err
 	}
 	if !quiet {
 		fmt.Fprint(os.Stderr, "Credential: ")
@@ -49,13 +33,28 @@ func Command(operation, name string, quiet bool) error {
 		return err
 	}
 	defer clear(secret)
-	if len(secret) == 0 || bytes.ContainsAny(secret, "\x00\r\n") {
+	if !utils.SingleLine(secret) {
 		return errors.New("credential must be a nonempty single line")
 	}
-	if len(store) == 0 {
+	if len(s) == 0 {
 		return keyring.Set("sshw", name, string(secret))
 	}
-	_, err = store.run("set", name, secret)
+	_, err = s.run("set", name, secret)
+	return err
+}
+
+func (s Store) Delete(name string) error {
+	if name == "" {
+		return errors.New("credential name cannot be empty")
+	}
+	if len(s) == 0 {
+		err := keyring.Delete("sshw", name)
+		if errors.Is(err, keyring.ErrNotFound) {
+			return nil
+		}
+		return err
+	}
+	_, err := s.run("delete", name, nil)
 	return err
 }
 
@@ -69,7 +68,7 @@ func (s Store) Get(account string) ([]byte, error) {
 	} else {
 		secret, err = s.run("get", account, nil)
 	}
-	if err == nil && (len(secret) == 0 || bytes.ContainsAny(secret, "\x00\r\n")) {
+	if err == nil && !utils.SingleLine(secret) {
 		err = errors.New("credential must be a nonempty single line")
 	}
 	if err != nil {

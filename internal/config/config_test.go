@@ -13,8 +13,8 @@ import (
 
 func TestPluginDefaultsAndOverrides(t *testing.T) {
 	for _, sample := range []struct{ file, body string }{
-		{"config.toml", "[Plugins.stats]\nEnabled = true\nCommand = 'echo text ready'\n[Plugins.renderer]\nSeparator = ''\n"},
-		{"config.json", `{"Plugins":{"stats":{"Enabled":true,"Command":"echo text ready"},"renderer":{"Separator":""}}}`},
+		{"config.toml", "[Plugins.stats]\nEnabled = true\nCommand = 'echo ready'\n[Plugins.renderer]\nSeparator = ''\n"},
+		{"config.json", `{"Plugins":{"stats":{"Enabled":true,"Command":"echo ready"},"renderer":{"Separator":""}}}`},
 	} {
 		t.Run(sample.file, func(t *testing.T) {
 			home := t.TempDir()
@@ -51,7 +51,7 @@ func TestPluginDefaultsAndOverrides(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if s.Interval <= 0 || s.Timeout <= 0 || s.Command != "echo text ready" ||
+			if s.Interval <= 0 || s.Timeout <= 0 || s.Command != "echo ready" ||
 				r.Mode != renderer.DECSTBM || refresh <= 0 || r.Separator == nil || *r.Separator != "" {
 				t.Fatalf("defaults or overrides not applied: stats=%+v renderer=%+v", s, r)
 			}

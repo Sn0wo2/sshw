@@ -1,3 +1,5 @@
+github.com/Sn0wo2/caelum v0.5.1 h1:Ah5RBzo4zkCi2Iv+iCXvJ1yn2r+3TwFPzsLTnh6MHio=
+github.com/Sn0wo2/caelum v0.5.1/go.mod h1:ohg2GFAlEKb8vISnExY2jiDQwhlHvyF+jvF9bT9DAJI=
 github.com/Sn0wo2/ordo v0.0.0 h1:0xlKkM3CC7m3c9c+zO4jXkMncOyRl/m1cyCAs4uTW9Y=
 github.com/Sn0wo2/ordo v0.0.0/go.mod h1:mziDvwMZ5ye2t7NTr6Bfnya8rMpPQReBna3xmmWppck=
 github.com/aymanbagabas/go-pty v0.2.3 h1:hsqcTIUV8I4iTSh3HQl61CR2wh0YPS6gHOYLhAfWu/E=
@@ -13,6 +15,8 @@ github.com/creack/pty v1.1.24 h1:bJrF4RRfyJnbTJqzRLHzcGaZK1NeM5kTC9jGgovnR1s=
 github.com/creack/pty v1.1.24/go.mod h1:08sCNb52WyoAwi2QDyzUCTgcvVFhUzewun7wtTfvcwE=
 github.com/danieljoos/wincred v1.2.3 h1:v7dZC2x32Ut3nEfRH+vhoZGvN72+dQ/snVXo/vMFLdQ=
 github.com/danieljoos/wincred v1.2.3/go.mod h1:6qqX0WNrS4RzPZ1tnroDzq9kY3fu1KwE7MRLQK4X0bs=
+github.com/ebitengine/purego v0.11.3 h1:OB+JLpdm7ioymhyA+6s5kbb/uOuYycAgL8NNTFc5MLg=
+github.com/ebitengine/purego v0.11.3/go.mod h1:DCHPP08djqhNSoTfImcnHYQRZmd0qhakvrozqaEYhGQ=
 github.com/godbus/dbus/v5 v5.2.4 h1:F2gUCy++NMIxGmo9J+z5le/+ZC8W1OgeR51P4i9ZB/U=
 github.com/godbus/dbus/v5 v5.2.4/go.mod h1:3AAv2+hPq5rdnr5txxxRwiGjPXamgoIHgz9FPBfOp3c=
 github.com/gofrs/flock v0.13.2 h1:9o62TArG4T0f8L46kSf8sLtNUGvJEfiCK9md7/ilko0=

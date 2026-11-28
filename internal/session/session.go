@@ -11,11 +11,11 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/Sn0wo2/sshw/internal/config"
 	"github.com/Sn0wo2/sshw/internal/expect"
 	"github.com/Sn0wo2/sshw/internal/ssh"
 	"github.com/Sn0wo2/sshw/pkg/plugin"
 	"github.com/Sn0wo2/sshw/pkg/terminal"
-	"github.com/Sn0wo2/sshw/pkg/utils"
 )
 
 const historyLimit = 8 << 20
@@ -82,10 +82,10 @@ type session struct {
 	err      error
 }
 
-func newSession(args []string, dir string, size terminal.Size, quiet bool, auth plugin.Authentication) (*session, error) {
+func newSession(args []string, dir string, size terminal.Size, quiet bool, auth plugin.Authentication, cfg config.Config) (*session, error) {
 	ready := ":sshw:" + rand.Text() + ":"
 	cmd, e, stopAskpass, err := ssh.Arguments(args).PrepareSession(dir, quiet,
-		"PS1='sshw$ ' PS2='> ' ENV=; export PS1 PS2 ENV; printf '%s' '"+ready+"'; exec sh -i", auth)
+		"PS1='sshw$ ' PS2='> ' ENV=; export PS1 PS2 ENV; printf '%s' '"+ready+"'; exec sh -i", auth, cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -94,8 +94,7 @@ func newSession(args []string, dir string, size terminal.Size, quiet bool, auth 
 		stopAskpass()
 		return nil, err
 	}
-	s := &session{terminal: t, changed: make(chan struct{}), finished: make(chan struct{})}
-	s.input.Writer = t
+	s := &session{terminal: t, input: terminal.Input{Writer: t}, changed: make(chan struct{}), finished: make(chan struct{})}
 	go func() {
 		defer stopAskpass()
 		s.pump(ready, e)
@@ -105,67 +104,49 @@ func newSession(args []string, dir string, size terminal.Size, quiet bool, auth 
 
 func (s *session) pump(ready string, e expect.Expect) {
 	defer s.terminal.Close()
-	type result struct {
-		code int
-		err  error
-	}
-	wait := make(chan result, 1)
-	go func() {
-		code, err := s.terminal.Wait()
-		wait <- result{code, err}
-	}()
-	var readErr error
 	marker := []byte(ready)
-	buf := make([]byte, 8192)
 	var pending []byte
-	for {
-		n, err := s.terminal.Read(buf)
-		if n > 0 {
-			s.mu.Lock()
-			data := buf[:n]
-			if !s.ready {
-				pending = append(pending, data...)
-				if i := bytes.Index(pending, marker); i >= 0 {
-					s.history = append(s.history, pending[:i]...)
-					data = pending[i+len(marker):]
-					pending = nil
-					s.ready = true
-				} else {
-					offset := max(0, len(pending)-len(marker)+1)
-					for offset < len(pending) && !bytes.HasPrefix(marker, pending[offset:]) {
-						offset++
-					}
-					data = pending[:offset]
+	code, err := s.terminal.Drain(func(p []byte) error {
+		s.mu.Lock()
+		data := p
+		if !s.ready {
+			pending = append(pending, p...)
+			if i := bytes.Index(pending, marker); i >= 0 {
+				s.history = append(s.history, pending[:i]...)
+				data = pending[i+len(marker):]
+				pending = nil
+				s.ready = true
+			} else {
+				offset := max(0, len(pending)-len(marker)+1)
+				for offset < len(pending) && !bytes.HasPrefix(marker, pending[offset:]) {
+					offset++
 				}
+				data = pending[:offset]
 			}
-			s.history = append(s.history, data...)
-			if c := s.capture; c != nil && !c.done {
-				if offset, done := c.feed(data, s.base+int64(len(s.history))); done {
-					s.cursor = offset
-				}
-			}
-			if !s.ready {
-				pending = pending[:copy(pending, pending[len(data):])]
-			}
-			if len(s.history) > historyLimit {
-				const drop = historyLimit / 4
-				s.history = s.history[:copy(s.history, s.history[drop:])]
-				s.base += drop
-			}
-			close(s.changed)
-			s.changed = make(chan struct{})
-			s.mu.Unlock()
-			e.Feed(buf[:n], s.input.Send)
 		}
-		if err != nil {
-			readErr = terminal.ReadError(err)
-			break
+		s.history = append(s.history, data...)
+		if c := s.capture; c != nil && !c.done {
+			if offset, done := c.feed(data, s.base+int64(len(s.history))); done {
+				s.cursor = offset
+			}
 		}
-	}
-	res := <-wait
+		if !s.ready {
+			pending = pending[:copy(pending, pending[len(data):])]
+		}
+		if len(s.history) > historyLimit {
+			const drop = historyLimit / 4
+			s.history = s.history[:copy(s.history, s.history[drop:])]
+			s.base += drop
+		}
+		close(s.changed)
+		s.changed = make(chan struct{})
+		s.mu.Unlock()
+		e.Feed(p, s.input.Send, nil)
+		return nil
+	}, 0)
 	s.mu.Lock()
 	s.history = append(s.history, pending...)
-	s.code, s.err, s.closed = res.code, errors.Join(readErr, res.err), true
+	s.code, s.err, s.closed = code, err, true
 	close(s.changed)
 	close(s.finished)
 	s.mu.Unlock()
@@ -189,11 +170,16 @@ func (s *session) status() (int, error) {
 	return s.code, s.err
 }
 
-var terminalControls = regexp.MustCompile(`\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[ -/]*[0-~])|\r`)
+var (
+	terminalControls = regexp.MustCompile(`\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[ -/]*[0-~])|\r`)
+	errSessionBusy   = errors.New("session is busy")
+)
+
+func cleanOutput(p []byte) []byte { return terminalControls.ReplaceAll(p, nil) }
 
 func (s *session) execute(ctx context.Context, command string) ([]byte, int, error) {
 	if !s.control.TryLock() {
-		return nil, 1, errors.New("session is busy")
+		return nil, 1, errSessionBusy
 	}
 	defer s.control.Unlock()
 	if strings.ContainsRune(command, 0) {
@@ -241,7 +227,7 @@ func (s *session) execute(ctx context.Context, command string) ([]byte, int, err
 		s.input.Unlock()
 		return nil, 1, err
 	}
-	err := (utils.IO{}).WriteAll(s.input.Writer, []byte(line))
+	_, err := s.input.Writer.Write([]byte(line))
 	s.input.Unlock()
 	if err != nil {
 		_ = s.terminal.Stop()
@@ -269,7 +255,7 @@ func (s *session) execute(ctx context.Context, command string) ([]byte, int, err
 				}
 			}
 			s.mu.Unlock()
-			return terminalControls.ReplaceAll(capture.output, nil), code, err
+			return cleanOutput(capture.output), code, err
 		}
 		s.mu.Unlock()
 		select {

@@ -61,14 +61,25 @@ func Defaults() map[string]any {
 	return map[string]any{"Mode": string(DECSTBM), "Refresh": "1s", "Separator": defaultSeparator}
 }
 
+func (r *Renderer) Attach(cfg plugin.Config, output io.Writer) (time.Duration, error) {
+	refresh, err := r.Configure(cfg)
+	if err != nil {
+		return 0, err
+	}
+	if r.Mode != DECSTBM {
+		return 0, errors.New("interactive OpenSSH requires decstbm; inline needs a renderer-owned output layout")
+	}
+	r.Output = output
+	return refresh, nil
+}
+
 func (r *Renderer) Configure(config plugin.Config) (time.Duration, error) {
 	var settings struct {
-		Enabled            bool
 		AllowSGR, Wrap     bool
 		Mode               Mode
 		Refresh, Separator string
 	}
-	if _, err := config.Decode(&settings); err != nil {
+	if err := config.Decode(&settings); err != nil {
 		return 0, err
 	}
 	refresh, err := time.ParseDuration(settings.Refresh)

@@ -20,9 +20,16 @@ func (Login) Configure(cmd *exec.Cmd, quiet bool, rules []plugin.CredentialRule,
 	return askpass.Configure(cmd, quiet, func(prompt string) ([]byte, error) {
 		for i := range rules {
 			rule := &rules[i]
-			if rule.Active() && rule.Pattern.MatchString(prompt) {
+			if (rule.Manual || rule.Active()) && rule.Pattern.MatchString(prompt) {
+				if rule.Manual {
+					return nil, nil
+				}
 				rule.Remaining--
-				return get(rule.Name)
+				secret, err := get(rule.Name)
+				if err == nil && len(secret) == 0 {
+					return nil, nil
+				}
+				return secret, err
 			}
 		}
 		return nil, nil

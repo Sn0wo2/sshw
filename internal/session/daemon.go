@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Sn0wo2/sshw/internal/config"
 	"github.com/Sn0wo2/sshw/internal/session/local"
 	"github.com/Sn0wo2/sshw/internal/session/protocol"
 	"github.com/Sn0wo2/sshw/pkg/plugin"
@@ -23,16 +24,17 @@ import (
 )
 
 type daemon struct {
-	auth     plugin.Authentication
-	mu       sync.Mutex
-	sessions map[string]*session
-	attached map[*session]bool
-	listener net.Listener
-	active   int
-	stopping bool
+	auth       plugin.Authentication
+	loadConfig func() (config.Config, error)
+	mu         sync.Mutex
+	sessions   map[string]*session
+	attached   map[*session]bool
+	listener   net.Listener
+	active     int
+	stopping   bool
 }
 
-func Serve(auth plugin.Authentication) error {
+func Serve(auth plugin.Authentication, loadConfig func() (config.Config, error)) error {
 	socket, err := local.SocketPath()
 	if err != nil {
 		return err
@@ -56,7 +58,7 @@ func Serve(auth plugin.Authentication) error {
 	}
 	defer listener.Close()
 	defer os.Remove(socket)
-	d := daemon{auth: auth, sessions: make(map[string]*session), attached: make(map[*session]bool), listener: listener}
+	d := daemon{auth: auth, loadConfig: loadConfig, sessions: make(map[string]*session), attached: make(map[*session]bool), listener: listener}
 	startup := time.AfterFunc(10*time.Second, func() {
 		d.mu.Lock()
 		defer d.mu.Unlock()
@@ -101,204 +103,257 @@ func (d *daemon) stopIfIdle() {
 	}
 }
 
+type responder struct {
+	conn    net.Conn
+	encoder *json.Encoder
+}
+
+func (r responder) send(output []byte, code int, err error) error {
+	reply := protocol.Reply{Output: output, Code: code, Done: true}
+	if err != nil {
+		reply.Error = err.Error()
+	}
+	_ = r.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	return r.encoder.Encode(reply)
+}
+
+func (r responder) stream(output []byte) error {
+	_ = r.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	return r.encoder.Encode(protocol.Reply{Output: output})
+}
+
 func (d *daemon) handle(conn net.Conn) {
 	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 	scanner := bufio.NewScanner(conn)
 	scanner.Buffer(make([]byte, 4096), 1<<20)
-	var r protocol.Request
-	if !scanner.Scan() || json.Unmarshal(scanner.Bytes(), &r) != nil {
+	var request protocol.Request
+	if !scanner.Scan() || json.Unmarshal(scanner.Bytes(), &request) != nil {
 		return
 	}
 	_ = conn.SetReadDeadline(time.Time{})
-	encoder := json.NewEncoder(conn)
-	reply := func(output []byte, code int, err error) error {
-		res := protocol.Reply{Output: output, Code: code, Done: true}
-		if err != nil {
-			res.Error = err.Error()
-		}
-		_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-		return encoder.Encode(res)
-	}
-	if r.Operation == "list" {
-		type entry struct {
-			ID     string `json:"id"`
-			Status string `json:"status"`
-		}
-		d.mu.Lock()
-		entries := make([]entry, 0, len(d.sessions))
-		for id, s := range d.sessions {
-			status := "running"
-			select {
-			case <-s.finished:
-				status = "finished"
-			default:
-				if d.attached[s] {
-					status = "attached"
-				}
-			}
-			entries = append(entries, entry{id, status})
-		}
-		d.mu.Unlock()
-		sort.Slice(entries, func(i, j int) bool { return entries[i].ID < entries[j].ID })
-		if r.JSON {
-			data, err := json.Marshal(entries)
-			reply(append(data, '\n'), 0, err)
-		} else {
-			var output strings.Builder
-			for _, item := range entries {
-				fmt.Fprintf(&output, "%q\t%s\n", item.ID, item.Status)
-			}
-			reply([]byte(output.String()), 0, nil)
-		}
+	reply := responder{conn: conn, encoder: json.NewEncoder(conn)}
+	if request.Operation == "list" {
+		d.list(request.JSON, reply)
 		return
 	}
-	if r.ID == "" || len(r.ID) > 512 {
-		reply(nil, 1, errors.New("invalid session ID"))
+	if request.ID == "" || len(request.ID) > 512 {
+		reply.send(nil, 1, errors.New("invalid session ID"))
 		return
 	}
-	r.Size.Width = min(32767, max(1, r.Size.Width))
-	r.Size.Height = min(32767, max(1, r.Size.Height))
+	request.Size = request.Size.Clamp()
+	s, err := d.session(request)
+	if err != nil {
+		reply.send(nil, 1, err)
+		return
+	}
+	d.dispatch(s, request, scanner, reply)
+}
+
+func (d *daemon) session(request protocol.Request) (*session, error) {
 	d.mu.Lock()
-	s := d.sessions[r.ID]
-	if s == nil && (r.Operation == "open" || r.Operation == "exec") {
-		if !filepath.IsAbs(r.Dir) {
-			d.mu.Unlock()
-			reply(nil, 1, errors.New("session requires an absolute working directory"))
-			return
-		}
-		args := r.Args
-		if len(args) == 0 {
-			args = []string{"--", r.ID}
-		}
-		var err error
-		s, err = newSession(args, r.Dir, r.Size, r.Quiet, d.auth)
-		if err != nil {
-			d.mu.Unlock()
-			reply(nil, 1, err)
-			return
-		}
-		d.sessions[r.ID] = s
-		go func() {
-			<-s.finished
-			time.AfterFunc(30*time.Second, func() {
-				d.mu.Lock()
-				defer d.mu.Unlock()
-				if d.sessions[r.ID] == s {
-					delete(d.sessions, r.ID)
-				}
-				d.stopIfIdle()
-			})
-		}()
-	}
-	if s == nil {
-		d.mu.Unlock()
-		reply(nil, 1, errors.New("session not found"))
-		return
-	}
+	s := d.sessions[request.ID]
 	d.mu.Unlock()
-	switch r.Operation {
-	case "open":
-		reply(nil, 0, nil)
-	case "close":
-		var err error
+	if s != nil {
+		return s, nil
+	}
+	if request.Operation != "open" && request.Operation != "exec" {
+		return nil, errors.New("session not found")
+	}
+	if !filepath.IsAbs(request.Dir) {
+		return nil, errors.New("session requires an absolute working directory")
+	}
+	args := request.Args
+	if len(args) == 0 {
+		args = []string{"--", request.ID}
+	}
+	cfg, err := d.loadConfig()
+	if err != nil {
+		return nil, err
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if s := d.sessions[request.ID]; s != nil {
+		return s, nil
+	}
+	s, err = newSession(args, request.Dir, request.Size, request.Quiet, d.auth, cfg)
+	if err != nil {
+		return nil, err
+	}
+	d.sessions[request.ID] = s
+	go func() {
+		<-s.finished
+		time.AfterFunc(30*time.Second, func() {
+			d.mu.Lock()
+			defer d.mu.Unlock()
+			if d.sessions[request.ID] == s {
+				delete(d.sessions, request.ID)
+			}
+			d.stopIfIdle()
+		})
+	}()
+	return s, nil
+}
+
+func (d *daemon) list(jsonOutput bool, reply responder) {
+	type entry struct {
+		ID     string `json:"id"`
+		Status string `json:"status"`
+	}
+	d.mu.Lock()
+	entries := make([]entry, 0, len(d.sessions))
+	for id, s := range d.sessions {
+		status := "running"
 		select {
 		case <-s.finished:
+			status = "finished"
 		default:
-			err = s.terminal.Stop()
+			if d.attached[s] {
+				status = "attached"
+			}
 		}
-		if errors.Is(err, os.ErrProcessDone) {
-			err = nil
+		entries = append(entries, entry{id, status})
+	}
+	d.mu.Unlock()
+	sort.Slice(entries, func(i, j int) bool { return entries[i].ID < entries[j].ID })
+	if jsonOutput {
+		data, err := json.Marshal(entries)
+		reply.send(append(data, '\n'), 0, err)
+		return
+	}
+	var output strings.Builder
+	for _, item := range entries {
+		fmt.Fprintf(&output, "%q\t%s\n", item.ID, item.Status)
+	}
+	reply.send([]byte(output.String()), 0, nil)
+}
+
+func (d *daemon) dispatch(s *session, request protocol.Request, scanner *bufio.Scanner, reply responder) {
+	switch request.Operation {
+	case "open":
+		reply.send(nil, 0, nil)
+	case "close":
+		if err := d.close(s, request.ID); err != nil {
+			reply.send(nil, 1, err)
+		} else {
+			reply.send(nil, 0, nil)
 		}
-		if err != nil {
-			reply(nil, 1, err)
-			return
-		}
-		<-s.finished
-		d.mu.Lock()
-		if d.sessions[r.ID] == s {
-			delete(d.sessions, r.ID)
-		}
-		d.mu.Unlock()
-		reply(nil, 0, nil)
 	case "read":
-		if !s.control.TryLock() {
-			reply(nil, 1, errors.New("session is busy"))
-			return
+		d.read(s, reply)
+	case "exec":
+		d.exec(s, request.Command, reply)
+	case "attach":
+		d.attach(s, request, scanner, reply)
+	default:
+		reply.send(nil, 1, errors.New("unknown session operation"))
+	}
+}
+
+func (d *daemon) close(s *session, id string) error {
+	var err error
+	select {
+	case <-s.finished:
+	default:
+		err = s.terminal.Stop()
+	}
+	if errors.Is(err, os.ErrProcessDone) {
+		err = nil
+	}
+	if err != nil {
+		return err
+	}
+	<-s.finished
+	d.mu.Lock()
+	if d.sessions[id] == s {
+		delete(d.sessions, id)
+	}
+	d.mu.Unlock()
+	return nil
+}
+
+func (d *daemon) read(s *session, reply responder) {
+	if !s.control.TryLock() {
+		reply.send(nil, 1, errSessionBusy)
+		return
+	}
+	defer s.control.Unlock()
+	p, offset, closed := s.output()
+	var code int
+	var err error
+	if closed {
+		code, err = s.status()
+	}
+	if reply.send(cleanOutput(p), code, err) == nil {
+		s.commitOutput(offset)
+	}
+}
+
+func (d *daemon) exec(s *session, command string, reply responder) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	go func() {
+		_, _ = io.Copy(io.Discard, reply.conn)
+		cancel()
+	}()
+	p, code, err := s.execute(ctx, command)
+	reply.send(p, code, err)
+}
+
+func (d *daemon) attach(s *session, request protocol.Request, scanner *bufio.Scanner, reply responder) {
+	if !s.control.TryLock() {
+		reply.send(nil, 1, errSessionBusy)
+		return
+	}
+	defer s.control.Unlock()
+	d.mu.Lock()
+	d.attached[s] = true
+	d.mu.Unlock()
+	defer func() {
+		d.mu.Lock()
+		delete(d.attached, s)
+		d.mu.Unlock()
+	}()
+	_ = s.terminal.Resize(request.Size.Width, request.Size.Height)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for scanner.Scan() {
+			var msg protocol.Request
+			if json.Unmarshal(scanner.Bytes(), &msg) != nil {
+				return
+			}
+			if len(msg.Input) != 0 && s.input.Send(msg.Input) != nil {
+				return
+			}
+			if msg.Size.Width > 0 && msg.Size.Height > 0 {
+				msg.Size = msg.Size.Clamp()
+				_ = s.terminal.Resize(msg.Size.Width, msg.Size.Height)
+			}
 		}
-		defer s.control.Unlock()
+	}()
+	defer func() {
+		_ = reply.conn.Close()
+		<-done
+	}()
+	for {
+		s.mu.Lock()
+		changed := s.changed
+		s.mu.Unlock()
 		p, offset, closed := s.output()
-		var code int
-		var err error
-		if closed {
-			code, err = s.status()
-		}
-		if reply(terminalControls.ReplaceAll(p, nil), code, err) == nil {
+		if len(p) > 0 {
+			if reply.stream(p) != nil {
+				return
+			}
 			s.commitOutput(offset)
 		}
-	case "exec":
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-		defer cancel()
-		go func() {
-			_, _ = io.Copy(io.Discard, conn)
-			cancel()
-		}()
-		p, code, err := s.execute(ctx, r.Command)
-		reply(p, code, err)
-	case "attach":
-		if !s.control.TryLock() {
-			reply(nil, 1, errors.New("session is busy"))
+		if closed {
+			code, err := s.status()
+			reply.send(nil, code, err)
 			return
 		}
-		defer s.control.Unlock()
-		d.mu.Lock()
-		d.attached[s] = true
-		d.mu.Unlock()
-		defer func() {
-			d.mu.Lock()
-			delete(d.attached, s)
-			d.mu.Unlock()
-		}()
-		_ = s.terminal.Resize(r.Size.Width, r.Size.Height)
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			for scanner.Scan() {
-				var msg protocol.Request
-				if json.Unmarshal(scanner.Bytes(), &msg) != nil {
-					return
-				}
-				if len(msg.Input) != 0 && s.input.Send(msg.Input) != nil {
-					return
-				}
-				if msg.Size.Width > 0 && msg.Size.Height > 0 {
-					_ = s.terminal.Resize(min(32767, msg.Size.Width), min(32767, msg.Size.Height))
-				}
-			}
-		}()
-		for {
-			s.mu.Lock()
-			changed := s.changed
-			s.mu.Unlock()
-			p, offset, closed := s.output()
-			if len(p) > 0 {
-				_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-				if encoder.Encode(protocol.Reply{Output: p}) != nil {
-					return
-				}
-				s.commitOutput(offset)
-			}
-			if closed {
-				code, err := s.status()
-				reply(nil, code, err)
-				return
-			}
-			select {
-			case <-done:
-				return
-			case <-changed:
-			}
+		select {
+		case <-done:
+			return
+		case <-changed:
 		}
-	default:
-		reply(nil, 1, errors.New("unknown session operation"))
 	}
 }

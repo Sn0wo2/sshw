@@ -11,6 +11,9 @@ type CredentialRule struct {
 	Name      string
 	Remaining int
 	Expires   time.Time
+	Manual    bool
+	Hint      string
+	Triggers  []string
 }
 
 func (r CredentialRule) Active() bool {
@@ -25,6 +28,16 @@ type Login interface {
 
 type Prompt interface {
 	Observe(bool, []CredentialRule, SecretLookup) func([]byte, func([]byte) error)
+}
+
+type InteractivePrompt interface {
+	Prompt
+	Bind(bool, []CredentialRule, SecretLookup) PromptSession
+}
+
+type PromptSession interface {
+	Feed([]byte, func([]byte) error, func(string) bool)
+	Input([]byte, func([]byte) error) error
 }
 
 type Authentication struct {

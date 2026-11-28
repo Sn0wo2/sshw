@@ -13,8 +13,12 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
-	"github.com/Sn0wo2/sshw/pkg/utils"
+	"github.com/Sn0wo2/sshw/internal/logging"
+
+	"github.com/Sn0wo2/caelum"
+	"golang.org/x/term"
 )
 
 const askpassEnv = "SSHW_INTERNAL_ASKPASS"
@@ -37,30 +41,37 @@ func Configure(cmd *exec.Cmd, quiet bool, respond func(string) ([]byte, error)) 
 	cmd.Args = slices.Insert(cmd.Args, 1, "-oKbdInteractiveAuthentication=no")
 	cmd.Env = append(cmd.Environ(), "SSH_ASKPASS="+executable, "SSH_ASKPASS_REQUIRE=force",
 		askpassEnv+"="+listener.Addr().String()+";"+token)
-	go func() {
-		for {
-			conn, err := listener.Accept()
-			if err != nil {
-				return
-			}
-			_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
-			var request askpassRequest
-			if json.NewDecoder(io.LimitReader(conn, 8192)).Decode(&request) == nil &&
-				subtle.ConstantTimeCompare([]byte(request.Token), []byte(token)) == 1 {
-				secret, err := respond(request.Prompt)
-				if err != nil {
-					if !quiet {
-						fmt.Fprintln(os.Stderr, "sshw: SSH authentication:", err)
-					}
-				} else if len(secret) != 0 {
-					_ = json.NewEncoder(conn).Encode(secret)
-				}
-				clear(secret)
-			}
-			_ = conn.Close()
-		}
-	}()
+	go serve(listener, token, quiet, respond)
 	return func() { _ = listener.Close() }, nil
+}
+
+func serve(listener net.Listener, token string, quiet bool, respond func(string) ([]byte, error)) {
+	for {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		answer(conn, token, quiet, respond)
+	}
+}
+
+func answer(conn net.Conn, token string, quiet bool, respond func(string) ([]byte, error)) {
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
+	var request askpassRequest
+	if json.NewDecoder(io.LimitReader(conn, 8192)).Decode(&request) != nil ||
+		subtle.ConstantTimeCompare([]byte(request.Token), []byte(token)) != 1 {
+		return
+	}
+	secret, err := respond(request.Prompt)
+	defer clear(secret)
+	if err != nil {
+		if !quiet {
+			logging.Logger.Warn("SSH authentication failed", caelum.Field{Key: "error", Value: err})
+		}
+		return
+	}
+	_ = json.NewEncoder(conn).Encode(secret)
 }
 
 func Handle(args []string) (bool, error) {
@@ -76,23 +87,60 @@ func Handle(args []string) (bool, error) {
 	if err != nil || host != "127.0.0.1" {
 		return true, errors.New("invalid authentication endpoint")
 	}
-	conn, err := net.DialTimeout("tcp4", address, 2*time.Second)
+	secret, err := requestSecret(address, token, args[0])
 	if err != nil {
 		return true, err
 	}
-	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
-	if err := json.NewEncoder(conn).Encode(askpassRequest{token, args[0]}); err != nil {
-		return true, err
-	}
-	var secret []byte
-	if err := json.NewDecoder(io.LimitReader(conn, 1<<20)).Decode(&secret); err != nil {
-		return true, err
+	if secret == nil {
+		if secret, err = promptConsole(args[0]); err != nil {
+			return true, err
+		}
 	}
 	defer clear(secret)
-	if err := (utils.IO{}).WriteAll(os.Stdout, secret); err != nil {
+	if _, err := os.Stdout.Write(secret); err != nil {
 		return true, err
 	}
 	_, err = fmt.Fprintln(os.Stdout)
 	return true, err
+}
+
+func requestSecret(address, token, prompt string) ([]byte, error) {
+	conn, err := net.DialTimeout("tcp4", address, 2*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
+	if err := json.NewEncoder(conn).Encode(askpassRequest{token, prompt}); err != nil {
+		return nil, err
+	}
+	var secret []byte
+	if err := json.NewDecoder(io.LimitReader(conn, 1<<20)).Decode(&secret); err != nil {
+		return nil, err
+	}
+	return secret, nil
+}
+
+func promptConsole(prompt string) ([]byte, error) {
+	input, output, err := openConsole()
+	if err != nil {
+		return nil, err
+	}
+	defer input.Close()
+	defer output.Close()
+	if _, err := fmt.Fprint(output, strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, prompt), " "); err != nil {
+		return nil, err
+	}
+	secret, err := term.ReadPassword(int(input.Fd()))
+	_, _ = fmt.Fprintln(output)
+	if err != nil {
+		clear(secret)
+		return nil, err
+	}
+	return secret, nil
 }

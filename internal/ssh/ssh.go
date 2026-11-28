@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/Sn0wo2/sshw/internal/config"
 	"github.com/Sn0wo2/sshw/internal/expect"
 	"github.com/Sn0wo2/sshw/pkg/plugin"
 	"github.com/Sn0wo2/sshw/pkg/utils"
@@ -16,13 +17,13 @@ import (
 
 type Arguments []string
 
-func (args Arguments) Explain(auth plugin.Authentication) (expect.Explanation, error) {
-	host, index := args.destination()
-	if host == "" || index != len(args)-1 {
+func (args Arguments) Explain(auth plugin.Authentication, cfg config.Config) (expect.Explanation, error) {
+	host, ok := args.target()
+	if !ok {
 		return expect.Explanation{}, errors.New("config explain requires OpenSSH options followed by one destination")
 	}
 	cmd := exec.Command("ssh", args...)
-	rules, err := expect.Load(host, cmd, true, auth)
+	rules, err := expect.Load(host, cmd, true, auth, cfg)
 	if err != nil {
 		return expect.Explanation{}, err
 	}
@@ -30,69 +31,104 @@ func (args Arguments) Explain(auth plugin.Authentication) (expect.Explanation, e
 }
 
 type execution struct {
-	cmd    *exec.Cmd
-	expect expect.Expect
+	cmd   *exec.Cmd
+	rules expect.Expect
 }
 
-func (args Arguments) Run(quiet bool, auth plugin.Authentication) (int, error) {
+func (args Arguments) Run(quiet bool, auth plugin.Authentication, cfg config.Config) (int, error) {
 	cmd := exec.Command("ssh", args...)
-	host, _ := args.destination()
-	e, err := expect.Load(host, cmd, quiet, auth)
-	if err != nil {
-		return 1, err
-	}
-	stopAskpass, err := e.ConfigureAskpass(cmd)
+	rules, stopAskpass, err := args.configure(cmd, quiet, auth, cfg)
 	if err != nil {
 		return 1, err
 	}
 	defer stopAskpass()
-	if !e.HasRemoteRules() {
-		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-		return (utils.Process{}).Result(cmd.Run())
+	if !rules.HasRemoteRules() {
+		return runNative(cmd)
 	}
-	run := execution{cmd: cmd, expect: e}
+	run := execution{cmd: cmd, rules: rules}
 	if term.IsTerminal(int(os.Stdin.Fd())) {
 		return run.terminal()
 	}
-	return run.redirected(e.ForceTTY(cmd))
+	return run.redirected(rules.ForceTTY(cmd))
 }
 
-func (args Arguments) PrepareSession(dir string, quiet bool, command string, auth plugin.Authentication) (*exec.Cmd, expect.Expect, func(), error) {
-	host, i := args.destination()
-	if host == "" || i != len(args)-1 {
+func (args Arguments) Native() (int, error) {
+	return runNative(exec.Command("ssh", args...))
+}
+
+func runNative(cmd *exec.Cmd) (int, error) {
+	stderr, flush := diagnosticOutput(os.Stderr)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, stderr
+	code, err := utils.ExitCode(cmd.Run())
+	return code, errors.Join(err, flush())
+}
+
+func (args Arguments) NativeOnly() bool {
+	host, _ := args.destination()
+	return host == ""
+}
+
+func (args Arguments) PrepareSession(dir string, quiet bool, command string, auth plugin.Authentication, cfg config.Config) (*exec.Cmd, expect.Expect, func(), error) {
+	if _, ok := args.target(); !ok {
 		return nil, expect.Expect{}, nil, errors.New("session requires OpenSSH options followed by exactly one destination")
 	}
 	cmd := exec.Command("ssh", slices.Concat([]string{"-tt"}, []string(args), []string{command})...)
 	cmd.Dir = dir
-	e, err := expect.Load(host, cmd, quiet, auth)
+	rules, stopAskpass, err := args.configure(cmd, quiet, auth, cfg)
 	if err != nil {
 		return nil, expect.Expect{}, nil, err
 	}
-	stopAskpass, err := e.ConfigureAskpass(cmd)
-	return cmd, e, stopAskpass, err
+	return cmd, rules, stopAskpass, nil
+}
+
+func (args Arguments) configure(cmd *exec.Cmd, quiet bool, auth plugin.Authentication, cfg config.Config) (expect.Expect, func(), error) {
+	host, _ := args.destination()
+	rules, err := expect.Load(host, cmd, quiet, auth, cfg)
+	if err != nil {
+		return expect.Expect{}, nil, err
+	}
+	stopAskpass, err := rules.ConfigureAskpass(cmd)
+	if err != nil {
+		return expect.Expect{}, nil, err
+	}
+	return rules, stopAskpass, nil
+}
+
+func (args Arguments) target() (string, bool) {
+	host, index := args.destination()
+	return host, host != "" && index == len(args)-1
 }
 
 func (args Arguments) destination() (string, int) {
+	host, index := "", len(args)
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if arg == "--" {
-			i++
-			if i == len(args) {
-				break
+			if host == "" && i+1 < len(args) {
+				host, index = args[i+1], i+1
 			}
-			arg = args[i]
+			break
 		} else if strings.HasPrefix(arg, "-") && len(arg) > 1 {
-			if j := strings.IndexAny(arg[1:], "BbcDEeFIiJLlmOoPpQRSWw"); j == len(arg)-2 {
-				i++
+			for j := 1; j < len(arg); j++ {
+				if strings.ContainsRune("GOQV", rune(arg[j])) {
+					return "", len(args)
+				}
+				if strings.ContainsRune("BbcDEeFIiJLlmOoPpQRSWw", rune(arg[j])) {
+					if j == len(arg)-1 {
+						i++
+					}
+					break
+				}
 			}
 			continue
 		}
-		if !strings.HasPrefix(arg, "ssh://") {
-			if at := strings.LastIndexByte(arg, '@'); at >= 0 {
-				arg = arg[at+1:]
-			}
+		if host != "" {
+			break
 		}
-		return arg, i
+		host, index = arg, i
 	}
-	return "", len(args)
+	if !strings.HasPrefix(host, "ssh://") {
+		host = host[strings.LastIndexByte(host, '@')+1:]
+	}
+	return host, index
 }

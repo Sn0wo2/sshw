@@ -12,12 +12,17 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Sn0wo2/sshw/internal/config"
 	"github.com/Sn0wo2/sshw/internal/expect"
 	"github.com/Sn0wo2/sshw/pkg/plugin"
 	"github.com/Sn0wo2/sshw/pkg/sshconfig"
 	"github.com/Sn0wo2/sshw/pkg/terminal"
 	"github.com/Sn0wo2/sshw/pkg/utils"
+
+	"golang.org/x/term"
 )
+
+const maxExecOutput = 1 << 20
 
 type managed struct {
 	input          io.WriteCloser
@@ -36,10 +41,15 @@ type managed struct {
 
 var _ plugin.Session = (*managed)(nil)
 
-func (args Arguments) Start(size terminal.Size, stdout, stderr io.Writer, quiet bool, auth plugin.Authentication) (plugin.Session, error) {
-	host, index := args.destination()
-	if host == "" || index != len(args)-1 || index != 0 || strings.HasPrefix(args[0], "-") {
+func (args Arguments) Start(size terminal.Size, stdout, stderr io.Writer, quiet bool, auth plugin.Authentication, cfg config.Config) (plugin.Session, error) {
+	if _, ok := args.target(); !ok || strings.HasPrefix(args[0], "-") {
 		return nil, errors.New("managed SSH requires a single destination without command-line options")
+	}
+	if stdout == nil {
+		stdout = io.Discard
+	}
+	if stderr == nil {
+		stderr = io.Discard
 	}
 	usePTY := size != (terminal.Size{})
 	flag := "-T"
@@ -47,11 +57,7 @@ func (args Arguments) Start(size terminal.Size, stdout, stderr io.Writer, quiet 
 		flag = "-tt"
 	}
 	cmd := exec.Command("ssh", flag, "--", args[0])
-	rules, err := expect.Load(host, cmd, quiet, auth)
-	if err != nil {
-		return nil, err
-	}
-	cleanup, err := rules.ConfigureAskpass(cmd)
+	rules, cleanup, err := args.configure(cmd, quiet, auth, cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -78,64 +84,71 @@ func (args Arguments) Start(size terminal.Size, stdout, stderr io.Writer, quiet 
 		path: cmd.Path, background: append(background, "--", args[0]), done: make(chan struct{}),
 	}
 	if usePTY {
-		if size.Width < 1 || size.Height < 1 || size.Width > 32767 || size.Height > 32767 {
-			return nil, errors.New("invalid SSH terminal size")
-		}
-		t, err := terminal.Start(cmd, size)
-		if err != nil {
+		if err := s.startPTY(cmd, size, stdout, rules, cleanup); err != nil {
 			return nil, err
 		}
-		s.pty = t
-		input := &sessionInput{Input: terminal.Input{Writer: t}}
-		s.input = input
-		go func() {
-			drained := make(chan error, 1)
-			go func() {
-				_, err := io.Copy(sink{primary: stdout, output: &s.stdout, observe: func(p []byte) {
-					rules.Feed(p, input.Send)
-				}}, t)
-				if err != nil {
-					_ = t.Stop()
-					_, _ = io.Copy(io.Discard, t)
-				}
-				drained <- err
-			}()
-			code, err := t.Wait()
-			timer := time.NewTimer(2 * time.Second)
-			defer timer.Stop()
-			select {
-			case readErr := <-drained:
-				err = errors.Join(err, terminal.ReadError(readErr))
-			case <-timer.C:
-				err = errors.Join(err, errors.New("timed out draining SSH terminal output"))
-			}
-			_ = t.Close()
-			cleanup()
-			s.finish(code, err)
-		}()
-	} else {
-		if rules.HasRemoteRules() {
-			return nil, errors.New("managed SSH with remote prompt rules requires a PTY")
-		}
-		input, err := cmd.StdinPipe()
-		if err != nil {
-			return nil, err
-		}
-		s.input = input
-		cmd.Stdout = sink{primary: stdout, output: &s.stdout}
-		cmd.Stderr = sink{primary: stderr, output: &s.stderr}
-		if err := cmd.Start(); err != nil {
-			_ = input.Close()
-			return nil, err
-		}
-		go func() {
-			code, err := (utils.Process{}).Result(cmd.Wait())
-			cleanup()
-			s.finish(code, err)
-		}()
+	} else if err := s.startPipe(cmd, stdout, stderr, rules, cleanup); err != nil {
+		return nil, err
 	}
 	started = true
 	return s, nil
+}
+
+func (s *managed) startPTY(cmd *exec.Cmd, size terminal.Size, stdout io.Writer, rules expect.Expect, cleanup func()) error {
+	if !size.Valid() {
+		return errors.New("invalid SSH terminal size")
+	}
+	t, err := terminal.Start(cmd, size)
+	if err != nil {
+		return err
+	}
+	s.pty = t
+	input := &sessionInput{Input: terminal.Input{Writer: t}, filter: rules.Input}
+	s.input = input
+	var hint func(string) bool
+	if term.IsTerminal(int(os.Stdin.Fd())) && term.IsTerminal(int(os.Stdout.Fd())) {
+		notice := &terminal.Notice{Output: stdout}
+		stdout, hint = notice, notice.Show
+		input.notice = notice
+	}
+	out, flush := diagnosticOutput(stdout)
+	writer := sink{primary: out, output: &s.stdout, observe: func(p []byte) {
+		rules.Feed(p, input.Send, hint)
+	}}
+	go func() {
+		code, err := t.Drain(writer.write, drainTimeout)
+		_ = t.Close()
+		if input.notice != nil {
+			_ = input.notice.Clear()
+		}
+		cleanup()
+		s.finish(code, errors.Join(err, flush()))
+	}()
+	return nil
+}
+
+func (s *managed) startPipe(cmd *exec.Cmd, stdout, stderr io.Writer, rules expect.Expect, cleanup func()) error {
+	if rules.HasRemoteRules() {
+		return errors.New("managed SSH with remote prompt rules requires a PTY")
+	}
+	input, err := cmd.StdinPipe()
+	if err != nil {
+		return err
+	}
+	s.input = input
+	cmd.Stdout = sink{primary: stdout, output: &s.stdout}
+	diagnostic, flush := diagnosticOutput(sink{primary: stderr, output: &s.stderr})
+	cmd.Stderr = diagnostic
+	if err := cmd.Start(); err != nil {
+		_ = input.Close()
+		return err
+	}
+	go func() {
+		code, err := utils.ExitCode(cmd.Wait())
+		cleanup()
+		s.finish(code, errors.Join(err, flush()))
+	}()
+	return nil
 }
 
 type sink struct {
@@ -145,21 +158,38 @@ type sink struct {
 }
 
 func (s sink) Write(p []byte) (int, error) {
-	if s.primary != nil {
-		if err := (utils.IO{}).WriteAll(s.primary, p); err != nil {
-			return 0, err
-		}
+	if err := s.write(p); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+func (s sink) write(p []byte) error {
+	n, err := s.primary.Write(p)
+	if err != nil {
+		return err
+	}
+	if n != len(p) {
+		return io.ErrShortWrite
 	}
 	if s.observe != nil {
 		s.observe(p)
 	}
-	return s.output.Write(p)
+	s.output.Write(p)
+	return nil
 }
 
-type sessionInput struct{ terminal.Input }
+type sessionInput struct {
+	terminal.Input
+	filter func([]byte, func([]byte) error) error
+	notice *terminal.Notice
+}
 
 func (s *sessionInput) Write(p []byte) (int, error) {
-	if err := s.Send(p); err != nil {
+	if s.notice != nil {
+		_ = s.notice.Clear()
+	}
+	if err := s.filter(p, s.Send); err != nil {
 		return 0, err
 	}
 	return len(p), nil
@@ -232,7 +262,7 @@ func (s *managed) Resize(size terminal.Size) error {
 	if s.pty == nil {
 		return errors.New("SSH session has no PTY")
 	}
-	if size.Width < 1 || size.Height < 1 || size.Width > 32767 || size.Height > 32767 {
+	if !size.Valid() {
 		return errors.New("invalid SSH terminal size")
 	}
 	s.mu.Lock()
@@ -300,7 +330,7 @@ func (s *managed) Exec(ctx context.Context, command string) ([]byte, error) {
 type execOutput struct{ bytes.Buffer }
 
 func (o *execOutput) Write(p []byte) (int, error) {
-	if len(p) > (1<<20)-o.Len() {
+	if len(p) > maxExecOutput-o.Len() {
 		return 0, errors.New("SSH exec output exceeds 1 MiB")
 	}
 	return o.Buffer.Write(p)

@@ -6,9 +6,7 @@ import (
 	"syscall"
 )
 
-type Process struct{}
-
-func (Process) Result(err error) (int, error) {
+func ExitCode(err error) (int, error) {
 	var exit *exec.ExitError
 	if errors.As(err, &exit) {
 		if status, ok := exit.Sys().(syscall.WaitStatus); ok && status.Signaled() {

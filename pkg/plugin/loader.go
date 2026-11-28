@@ -48,18 +48,11 @@ func (l Loader) Load(config func(string) Config) ([]Loaded, error) {
 		}
 		indices[meta.ID] = i
 		item := Loaded{Metadata: meta, Enabled: meta.DefaultOn, Config: config(meta.ID)}
-		var settings map[string]any
-		if _, err := item.Config.Decode(&settings); err != nil {
+		enabled, set, err := item.Config.Enabled()
+		if err != nil {
 			return nil, err
 		}
-		for key, value := range settings {
-			if key != "Enabled" && key != "enabled" {
-				continue
-			}
-			enabled, ok := value.(bool)
-			if !ok || explicit[i] {
-				return nil, fmt.Errorf("plugin %q needs a single boolean Enabled field", meta.ID)
-			}
+		if set {
 			explicit[i] = true
 			item.Enabled = enabled
 		}

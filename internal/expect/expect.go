@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/Sn0wo2/sshw/internal/config"
 	"github.com/Sn0wo2/sshw/internal/credential"
@@ -17,7 +19,7 @@ import (
 	"github.com/Sn0wo2/sshw/pkg/sshconfig"
 )
 
-func Load(host string, cmd *exec.Cmd, quiet bool, auth plugin.Authentication) (Expect, error) {
+func Load(host string, cmd *exec.Cmd, quiet bool, auth plugin.Authentication, cfg config.Config) (Expect, error) {
 	e := Expect{quiet: quiet, login: auth.Login}
 	if host == "" {
 		return e, nil
@@ -29,94 +31,136 @@ func Load(host string, cmd *exec.Cmd, quiet bool, auth plugin.Authentication) (E
 		}
 		host = uri.Hostname()
 	}
-	cfg, err := config.Load(nil)
-	if err != nil {
-		return e, err
-	}
 	e.store = credential.Store(cfg.CredentialCommand)
 	for _, entry := range cfg.Hosts {
 		if entry.Host == "" && entry.HostRegex == "" && entry.HostnameRegex == "" {
 			continue
 		}
-		if entry.Host != "" {
-			match, err := path.Match(strings.ToLower(entry.Host), strings.ToLower(host))
-			if err != nil {
-				return e, fmt.Errorf("invalid Host %q: %w", entry.Host, err)
-			}
-			if !match {
-				continue
-			}
+		match, err := e.matches(entry, host, cmd)
+		if err != nil {
+			return e, err
 		}
-		if entry.HostRegex != "" {
-			match, err := regexp.MatchString(entry.HostRegex, host)
-			if err != nil {
-				return e, fmt.Errorf("invalid HostRegex %q: %w", entry.HostRegex, err)
-			}
-			if !match {
-				continue
-			}
+		if !match {
+			continue
 		}
-		if entry.HostnameRegex != "" {
-			pattern, err := regexp.Compile(entry.HostnameRegex)
-			if err != nil {
-				return e, fmt.Errorf("invalid HostnameRegex %q: %w", entry.HostnameRegex, err)
-			}
-			if e.sshConfig == nil {
-				resolved, err := sshconfig.Resolve(cmd)
-				if err != nil {
-					return e, fmt.Errorf("resolve OpenSSH configuration: %w", err)
-				}
-				e.sshConfig = &resolved
-			}
-			if e.sshConfig.Hostname == "" || !pattern.MatchString(e.sshConfig.Hostname) {
-				continue
-			}
-		}
-		var remote []plugin.CredentialRule
-		for _, rule := range entry.Rules {
-			local := rule.Kind == "password" || rule.Kind == "passphrase"
-			if local && auth.Login == nil || !local && auth.Prompt == nil {
-				continue
-			}
-			pattern := rule.Pattern
-			if pattern == "" {
-				pattern = cfg.PromptPatterns[rule.Kind]
-			}
-			if pattern == "" || rule.Credential == "" || rule.Limit < 0 {
-				return e, fmt.Errorf("invalid Expect rule for %q", entry.Host)
-			}
-			re, err := regexp.Compile(pattern)
-			if err != nil {
-				return e, fmt.Errorf("Expect pattern: %w", err)
-			}
-			if re.MatchString("") {
-				return e, errors.New("Expect patterns must not match empty input")
-			}
-			limit := rule.Limit
-			if limit == 0 {
-				limit = cfg.PromptLimit
-			}
-			compiled := plugin.CredentialRule{Pattern: re, Name: rule.Credential, Remaining: limit}
-			if rule.Timeout != "" {
-				timeout, err := time.ParseDuration(rule.Timeout)
-				if err != nil || timeout <= 0 {
-					return e, fmt.Errorf("invalid Expect Timeout %q: use a positive duration such as 30s", rule.Timeout)
-				}
-				compiled.Expires = time.Now().Add(timeout)
-			}
-			e.kinds = append(e.kinds, rule.Kind)
-			if local {
-				e.local = append(e.local, compiled)
-			} else {
-				remote = append(remote, compiled)
-			}
-		}
-		if len(remote) != 0 {
-			e.observe = auth.Prompt.Observe(quiet, remote, e.store.Get)
-		}
-		break
+		err = e.apply(entry, quiet, auth, cfg)
+		return e, err
 	}
 	return e, nil
+}
+
+func (e *Expect) matches(entry config.Host, host string, cmd *exec.Cmd) (bool, error) {
+	if entry.Host != "" {
+		match, err := path.Match(strings.ToLower(entry.Host), strings.ToLower(host))
+		if err != nil {
+			return false, fmt.Errorf("invalid Host %q: %w", entry.Host, err)
+		}
+		if !match {
+			return false, nil
+		}
+	}
+	if entry.HostRegex != "" {
+		match, err := regexp.MatchString(entry.HostRegex, host)
+		if err != nil {
+			return false, fmt.Errorf("invalid HostRegex %q: %w", entry.HostRegex, err)
+		}
+		if !match {
+			return false, nil
+		}
+	}
+	if entry.HostnameRegex != "" {
+		pattern, err := regexp.Compile(entry.HostnameRegex)
+		if err != nil {
+			return false, fmt.Errorf("invalid HostnameRegex %q: %w", entry.HostnameRegex, err)
+		}
+		resolved, err := e.resolve(cmd)
+		if err != nil {
+			return false, fmt.Errorf("resolve OpenSSH configuration: %w", err)
+		}
+		return resolved.Hostname != "" && pattern.MatchString(resolved.Hostname), nil
+	}
+	return true, nil
+}
+
+func (e *Expect) apply(entry config.Host, quiet bool, auth plugin.Authentication, cfg config.Config) error {
+	var remote []plugin.CredentialRule
+	get := e.store.Get
+	if auth.Login != nil {
+		for _, rule := range entry.Login {
+			if rule.Mode == "" || rule.Mode == "manual" {
+				e.kinds = append(e.kinds, "login:manual")
+			} else {
+				e.kinds = append(e.kinds, "login:"+rule.Mode)
+				e.fresh = true
+				e.autoLogin = true
+			}
+			compiled, err := compile(rule, cfg.PromptLimit)
+			if err != nil {
+				return fmt.Errorf("Login: %w", err)
+			}
+			e.local = append(e.local, compiled)
+		}
+	}
+	if auth.Prompt != nil {
+		binding, interactive := auth.Prompt.(plugin.InteractivePrompt)
+		for _, rule := range entry.Prompts {
+			compiled, err := compile(rule.Login, cfg.PromptLimit)
+			if err != nil {
+				return fmt.Errorf("Prompts: %w", err)
+			}
+			if !utf8.ValidString(rule.Hint) || strings.ContainsFunc(rule.Hint, unicode.IsControl) {
+				return errors.New("Prompts Hint must be a single line without terminal controls")
+			}
+			if compiled.Manual && !interactive {
+				continue
+			}
+			compiled.Hint, compiled.Triggers = rule.Hint, rule.Triggers
+			if compiled.Manual {
+				e.kinds = append(e.kinds, "prompt:manual")
+			} else {
+				e.kinds = append(e.kinds, "prompt:auto")
+			}
+			e.fresh = e.fresh || compiled.Name != ""
+			remote = append(remote, compiled)
+		}
+		if len(remote) != 0 {
+			if interactive {
+				e.prompt = binding.Bind(quiet, remote, get)
+			} else {
+				e.observe = auth.Prompt.Observe(quiet, remote, get)
+			}
+		}
+	}
+	return nil
+}
+
+func compile(rule config.Login, defaultLimit int) (plugin.CredentialRule, error) {
+	manual := rule.Mode == "" || rule.Mode == "manual"
+	if !manual && rule.Mode != "auto" {
+		return plugin.CredentialRule{}, fmt.Errorf("invalid Mode %q: use manual or auto", rule.Mode)
+	}
+	if rule.Pattern == "" || rule.Limit < 0 || rule.Credential == "" && (!manual || rule.Legacy()) {
+		return plugin.CredentialRule{}, errors.New("Pattern is required, auto and legacy rules require Credential, and Limit cannot be negative")
+	}
+	pattern, err := regexp.Compile(rule.Pattern)
+	if err != nil {
+		return plugin.CredentialRule{}, err
+	}
+	if pattern.MatchString("") {
+		return plugin.CredentialRule{}, errors.New("Pattern must not match empty input")
+	}
+	if rule.Limit == 0 {
+		rule.Limit = defaultLimit
+	}
+	compiled := plugin.CredentialRule{Pattern: pattern, Name: rule.Credential, Remaining: rule.Limit, Manual: manual}
+	if rule.Timeout != "" {
+		timeout, err := time.ParseDuration(rule.Timeout)
+		if err != nil || timeout <= 0 {
+			return plugin.CredentialRule{}, fmt.Errorf("invalid Timeout %q: use a positive duration such as 30s", rule.Timeout)
+		}
+		compiled.Expires = time.Now().Add(timeout)
+	}
+	return compiled, nil
 }
 
 type Expect struct {
@@ -124,34 +168,34 @@ type Expect struct {
 	local     []plugin.CredentialRule
 	login     plugin.Login
 	observe   func([]byte, func([]byte) error)
+	prompt    plugin.PromptSession
+	fresh     bool
+	autoLogin bool
 	quiet     bool
 	store     credential.Store
 	sshConfig *sshconfig.Config
 }
 
 func (e *Expect) HasRemoteRules() bool {
-	return e.observe != nil
+	return e.prompt != nil || e.observe != nil
 }
 
 func (e *Expect) RequiresFreshConnection() bool {
-	return len(e.kinds) > 0
+	return e.fresh
 }
 
 func (e *Expect) ConfigureAskpass(cmd *exec.Cmd) (func(), error) {
 	if e.RequiresFreshConnection() {
-		if e.sshConfig == nil {
-			resolved, err := sshconfig.Resolve(cmd)
-			if err != nil {
-				return nil, fmt.Errorf("resolve OpenSSH configuration: %w", err)
-			}
-			e.sshConfig = &resolved
+		config, err := e.resolve(cmd)
+		if err != nil {
+			return nil, fmt.Errorf("resolve OpenSSH configuration: %w", err)
 		}
-		if e.sshConfig.ControlPath != "" && e.sshConfig.ControlPath != "none" {
+		if config.ControlPath != "" && config.ControlPath != "none" {
 			return nil, errors.New("automatic credentials require a fresh SSH connection; disable ControlPath")
 		}
 		cmd.Args = slices.Concat(cmd.Args[:1], []string{"-o", "StrictHostKeyChecking=yes", "-o", "ControlPath=none"}, cmd.Args[1:])
 	}
-	if len(e.local) == 0 {
+	if !e.autoLogin {
 		return func() {}, nil
 	}
 	return e.login.Configure(cmd, e.quiet, e.local, e.store.Get)
@@ -166,17 +210,16 @@ type Explanation struct {
 }
 
 func (e *Expect) Explain(cmd *exec.Cmd) (Explanation, error) {
-	if e.sshConfig == nil {
-		resolved, err := sshconfig.Resolve(cmd)
-		if err != nil {
-			return Explanation{}, err
-		}
-		e.sshConfig = &resolved
+	config, err := e.resolve(cmd)
+	if err != nil {
+		return Explanation{}, err
 	}
-	result := Explanation{Hostname: e.sshConfig.Hostname, Rules: append([]string{}, e.kinds...)}
+	rules := make([]string, len(e.kinds))
+	copy(rules, e.kinds)
+	result := Explanation{Hostname: config.Hostname, Rules: rules}
 	if e.RequiresFreshConnection() {
 		result.HostKeyPolicy = "strict"
-		if e.sshConfig.ControlPath != "" && e.sshConfig.ControlPath != "none" {
+		if config.ControlPath != "" && config.ControlPath != "none" {
 			result.BlockedReason = "automatic credentials require a fresh SSH connection; disable ControlPath"
 		}
 		result.CredentialSource = "keyring"
@@ -188,15 +231,33 @@ func (e *Expect) Explain(cmd *exec.Cmd) (Explanation, error) {
 }
 
 func (e *Expect) ForceTTY(cmd *exec.Cmd) bool {
-	if e.sshConfig != nil {
-		return e.sshConfig.RequestTTY == "force"
-	}
-	resolved, _ := sshconfig.Resolve(cmd)
-	return resolved.RequestTTY == "force"
+	config, _ := e.resolve(cmd)
+	return config != nil && config.RequestTTY == "force"
 }
 
-func (e *Expect) Feed(p []byte, send func([]byte) error) {
-	if e.observe != nil {
+func (e *Expect) Feed(p []byte, send func([]byte) error, hint func(string) bool) {
+	if e.prompt != nil {
+		e.prompt.Feed(p, send, hint)
+	} else if e.observe != nil {
 		e.observe(p, send)
 	}
+}
+
+func (e *Expect) Input(p []byte, send func([]byte) error) error {
+	if e.prompt != nil {
+		return e.prompt.Input(p, send)
+	}
+	return send(p)
+}
+
+func (e *Expect) resolve(cmd *exec.Cmd) (*sshconfig.Config, error) {
+	if e.sshConfig != nil {
+		return e.sshConfig, nil
+	}
+	resolved, err := sshconfig.Resolve(cmd)
+	if err != nil {
+		return nil, err
+	}
+	e.sshConfig = &resolved
+	return e.sshConfig, nil
 }

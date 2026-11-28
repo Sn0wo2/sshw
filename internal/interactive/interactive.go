@@ -8,29 +8,42 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Sn0wo2/sshw/internal/config"
 	"github.com/Sn0wo2/sshw/internal/ssh"
 	"github.com/Sn0wo2/sshw/pkg/plugin"
 	"github.com/Sn0wo2/sshw/pkg/terminal"
-	"github.com/Sn0wo2/sshw/plugins/renderer"
-	"github.com/Sn0wo2/sshw/plugins/stats"
 
 	"golang.org/x/term"
 )
 
-func Run(args ssh.Arguments, quiet bool, auth plugin.Authentication, view, metrics plugin.Loaded) (int, error) {
-	if !view.Enabled || len(args) != 1 || len(args[0]) == 0 || args[0][0] == '-' ||
+type Display interface {
+	plugin.Renderer
+	io.Writer
+	Attach(plugin.Config, io.Writer) (time.Duration, error)
+	DrawFooter(width, height int) error
+	Reset(height int) error
+	Rows() int
+}
+
+type Collector interface {
+	Configure(plugin.Config) error
+	Run(context.Context, plugin.Renderer, func(context.Context, string) ([]byte, error)) error
+}
+
+func Run(args ssh.Arguments, quiet bool, auth plugin.Authentication, cfg config.Config, view, metrics plugin.Loaded) (int, error) {
+	if !view.Enabled || len(args) != 1 || args[0] == "" || args[0][0] == '-' ||
 		!term.IsTerminal(int(os.Stdin.Fd())) || !term.IsTerminal(int(os.Stdout.Fd())) {
-		return args.Run(quiet, auth)
+		return args.Run(quiet, auth, cfg)
 	}
-	render := view.Instance.(*renderer.Renderer)
-	refresh, err := render.Configure(view.Config)
+	render, ok := view.Instance.(Display)
+	if !ok {
+		return 1, errors.New("renderer plugin does not support interactive display")
+	}
+	refresh, err := render.Attach(view.Config, os.Stdout)
 	if err != nil {
 		return 1, err
 	}
-	if render.Mode != renderer.DECSTBM {
-		return 1, errors.New("interactive OpenSSH requires decstbm; inline needs a renderer-owned output layout")
-	}
-	collector, _ := metrics.Instance.(*stats.Stats)
+	collector, _ := metrics.Instance.(Collector)
 	if collector != nil {
 		if err := collector.Configure(metrics.Config); err != nil {
 			return 1, err
@@ -38,7 +51,7 @@ func Run(args ssh.Arguments, quiet bool, auth plugin.Authentication, view, metri
 	}
 	size := terminal.CurrentSize()
 	if size.Height < 3 || size.Width < 2 {
-		return args.Run(quiet, auth)
+		return args.Run(quiet, auth, cfg)
 	}
 	restore, err := terminal.RawInput()
 	if err != nil {
@@ -46,13 +59,12 @@ func Run(args ssh.Arguments, quiet bool, auth plugin.Authentication, view, metri
 	}
 	defer restore()
 	defer terminal.EnableOutput()()
-	render.Output = os.Stdout
 	defer func() { _ = render.Reset(terminal.CurrentSize().Height) }()
 	if err := render.DrawFooter(size.Width, size.Height); err != nil {
 		return 1, err
 	}
 	remoteSize := terminal.Size{Width: size.Width, Height: size.Height - render.Rows()}
-	session, err := args.Start(remoteSize, render, nil, quiet, auth)
+	session, err := args.Start(remoteSize, render, nil, quiet, auth, cfg)
 	if err != nil {
 		return 1, err
 	}

@@ -35,7 +35,7 @@ func (o *output) Subscribe() plugin.Output {
 	return s
 }
 
-func (o *output) Write(p []byte) (int, error) {
+func (o *output) Write(p []byte) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	for s := range o.subs {
@@ -47,7 +47,6 @@ func (o *output) Write(p []byte) (int, error) {
 		}
 		s.chunks <- bytes.Clone(p)
 	}
-	return len(p), nil
 }
 
 func (o *output) Close() {

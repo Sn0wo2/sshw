@@ -11,6 +11,8 @@ import (
 
 	"github.com/Sn0wo2/sshw/pkg/terminal"
 	"github.com/Sn0wo2/sshw/pkg/utils"
+
+	"golang.org/x/term"
 )
 
 func (run execution) terminal() (int, error) {
@@ -28,38 +30,30 @@ func (run execution) terminal() (int, error) {
 	defer t.Close()
 	defer terminal.WatchSize(size, func(s terminal.Size) { _ = t.Resize(s.Width, s.Height) })()
 	input := &terminal.Input{Writer: t}
-	go func() {
-		_, _ = io.Copy(inputWriter(input.Send), os.Stdin)
-	}()
-	outputDone := make(chan error, 1)
-	go func() {
-		buf := make([]byte, 8192)
-		for {
-			n, err := t.Read(buf)
-			if n != 0 {
-				if outErr := (utils.IO{}).WriteAll(os.Stdout, buf[:n]); outErr != nil {
-					_ = t.Stop()
-					_, _ = io.Copy(io.Discard, t)
-					outputDone <- outErr
-					return
-				}
-				run.expect.Feed(buf[:n], input.Send)
-			}
-			if err != nil {
-				outputDone <- terminal.ReadError(err)
-				return
-			}
+	var out io.Writer = os.Stdout
+	var hint func(string) bool
+	accept := func(p []byte) error { return run.rules.Input(p, input.Send) }
+	if term.IsTerminal(int(os.Stdout.Fd())) {
+		notice := &terminal.Notice{Output: out}
+		out, hint = notice, notice.Show
+		defer notice.Clear()
+		accept = func(p []byte) error {
+			_ = notice.Clear()
+			return run.rules.Input(p, input.Send)
 		}
-	}()
-	code, waitErr := t.Wait()
-	timer := time.NewTimer(2 * time.Second)
-	defer timer.Stop()
-	select {
-	case err := <-outputDone:
-		return code, errors.Join(waitErr, err)
-	case <-timer.C:
-		return code, errors.Join(waitErr, errors.New("timed out draining SSH terminal output"))
 	}
+	out, flush := diagnosticOutput(out)
+	go func() {
+		_, _ = io.Copy(inputWriter(accept), os.Stdin)
+	}()
+	code, err := t.Drain(func(p []byte) error {
+		if _, err := out.Write(p); err != nil {
+			return err
+		}
+		run.rules.Feed(p, input.Send, hint)
+		return nil
+	}, drainTimeout)
+	return code, errors.Join(err, flush())
 }
 
 func (run execution) redirected(remoteTTY bool) (int, error) {
@@ -79,7 +73,7 @@ func (run execution) redirected(remoteTTY bool) (int, error) {
 	var mu sync.Mutex
 	observe := func(out io.Writer) inputWriter {
 		return func(p []byte) error {
-			if err := (utils.IO{}).WriteAll(out, p); err != nil {
+			if _, err := out.Write(p); err != nil {
 				ioErrors <- err
 				_ = cmd.Process.Kill()
 				return err
@@ -89,7 +83,7 @@ func (run execution) redirected(remoteTTY bool) (int, error) {
 			if inputClosed.Load() {
 				return nil
 			}
-			run.expect.Feed(p, func(secret []byte) error {
+			run.rules.Feed(p, func(secret []byte) error {
 				if len(responses) == cap(responses) {
 					return errors.New("SSH credential response queue is full")
 				}
@@ -99,11 +93,12 @@ func (run execution) redirected(remoteTTY bool) (int, error) {
 				}
 				responses <- response
 				return nil
-			})
+			}, nil)
 			return nil
 		}
 	}
-	cmd.Stdout, cmd.Stderr = observe(os.Stdout), observe(os.Stderr)
+	stderr, flush := diagnosticOutput(os.Stderr)
+	cmd.Stdout, cmd.Stderr = observe(os.Stdout), observe(stderr)
 	if err := cmd.Start(); err != nil {
 		return 1, err
 	}
@@ -160,12 +155,14 @@ func (run execution) redirected(remoteTTY bool) (int, error) {
 		default:
 		}
 	}
-	code, waitErr := (utils.Process{}).Result(err)
+	code, waitErr := utils.ExitCode(err)
 	for len(ioErrors) > 0 {
 		waitErr = errors.Join(waitErr, <-ioErrors)
 	}
-	return code, waitErr
+	return code, errors.Join(waitErr, flush())
 }
+
+const drainTimeout = 2 * time.Second
 
 type inputWriter func([]byte) error
 
