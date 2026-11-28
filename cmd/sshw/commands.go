@@ -1,9 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
+	"os"
 
+	"github.com/Sn0wo2/sshw/internal/config/transformer"
 	"github.com/Sn0wo2/sshw/internal/credential"
 	"github.com/Sn0wo2/sshw/internal/session/client"
 	"github.com/Sn0wo2/sshw/internal/ssh"
@@ -18,23 +22,15 @@ func newRoot(load func() (application, error), quiet bool, code *int) *cobra.Com
 		Short:        "Run OpenSSH with optional credentials and persistent sessions",
 		SilenceUsage: true, SilenceErrors: true,
 		CompletionOptions: cobra.CompletionOptions{DisableDefaultCmd: true},
-		Long: `Expect and plugin configuration: ~/.ssh/sshw/config.toml or ~/.ssh/sshw/config.json (TOML takes precedence).
-{"Hosts":[{"Host":"alias","Prompts":[{"Pattern":"Password: $","Credential":"name","Hint":" [Enter to autofill]","Triggers":["\r","\n","\r\n"]}],"Login":[{"Pattern":"password: $","Mode":"auto","Credential":"name"}]}]}
-Prompts and Login use explicitly configured Go regexps. Mode defaults to manual.
-Manual Prompts with a Credential can set Triggers to exact terminal input sequences; Hint is optional.
-Auto Login uses SSH_ASKPASS, requires preverified host keys and disables keyboard-interactive authentication.
-Remote prompt rules trust terminal output; enable only for trusted destinations.
-Limit bounds credential submissions per rule per connection (PromptLimit defaults to 1).
-Optional Timeout limits how long a rule can match after setup (for example, "30s").
-Optional CredentialCommand: absolute executable and fixed arguments, followed
-by get|set|delete sshw NAME. Secrets use stdin/stdout, without a newline.
-With redirected input and no remote TTY, Expect can answer stdin prompts
-only until stdin reaches EOF. For terminal prompts or prompts after EOF,
-request a remote TTY with ssh -tt.
-Local PTY mode combines stdout and stderr. With redirected input and a
-requested remote TTY, SSH uses pipes locally and EOF sends Ctrl-D to the
-remote terminal. This requires canonical input and the default EOF key.
-Persistent sessions require a POSIX shell on the remote host.`,
+		Long: `OpenSSH reads its own SSH configuration. sshw plugin settings live in
+~/.ssh/sshw/config.toml or ~/.ssh/sshw/config.json (TOML takes precedence).
+
+On Windows, repeating an interactive invocation reattaches to the same
+shell. Press Ctrl-] to detach without closing it. Reattached shells do not
+run background commands or Stats. Explicit session open/exec requires a
+POSIX shell on the remote host.
+
+Credential automation trusts matched prompts; enable it only for trusted hosts.`,
 		Run: func(cmd *cobra.Command, _ []string) { _ = cmd.Help() },
 	}
 	root.SetHelpCommand(&cobra.Command{Hidden: true})
@@ -97,7 +93,62 @@ Persistent sessions require a POSIX shell on the remote host.`,
 			},
 		})
 	}
-	configuration := &cobra.Command{Use: "config", Short: "Inspect effective SSH wrapper configuration"}
+	configuration := &cobra.Command{Use: "config", Short: "Inspect sshw settings and convert connection lists"}
+	var from, to, file string
+	convert := &cobra.Command{
+		Use: "convert FROM TO [FILE]", Args: cobra.MaximumNArgs(3),
+		Short: "Convert connection lists",
+		Long: `Read FILE or stdin and write the converted connection list to stdout.
+This command does not load or modify runtime configuration.
+
+Formats: csv, json, openssh, tabby, putty, kitty, winscp, winscp-reg,
+termius (host-list JSON), finalshell (connection JSON).
+Passwords and private key contents are not transferred. OpenSSH input
+supports static Host blocks, not Include or Match.`,
+		Example:           "  sshw config convert tabby openssh profiles.yaml > ssh_config",
+		PersistentPreRunE: func(*cobra.Command, []string) error { return nil },
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if len(args) != 0 {
+				if len(args) < 2 || from != "" || to != "" || len(args) == 3 && file != "" {
+					return fmt.Errorf("use convert FROM TO [FILE] or --from FORMAT --to FORMAT [-F FILE]")
+				}
+				from, to = args[0], args[1]
+				if len(args) == 3 {
+					file = args[2]
+				}
+			}
+			source, err := transformer.Lookup(from)
+			if err != nil {
+				return err
+			}
+			destination, err := transformer.Lookup(to)
+			if err != nil {
+				return err
+			}
+			input := cmd.InOrStdin()
+			if file != "" && file != "-" {
+				data, err := os.ReadFile(file)
+				if err != nil {
+					return err
+				}
+				input = bytes.NewReader(data)
+			}
+			targets, err := source.Parse(input)
+			if err != nil {
+				return fmt.Errorf("read %s input: %w", from, err)
+			}
+			output, err := destination.Marshal(targets)
+			if err != nil {
+				return fmt.Errorf("write %s output: %w", to, err)
+			}
+			_, err = io.Copy(cmd.OutOrStdout(), bytes.NewReader(output))
+			return err
+		},
+	}
+	convert.Flags().StringVar(&from, "from", "", "Input format")
+	convert.Flags().StringVar(&to, "to", "", "Output format")
+	convert.Flags().StringVarP(&file, "input", "F", "", "Input file (default: stdin)")
+	configuration.AddCommand(convert)
 	configuration.AddCommand(&cobra.Command{
 		Use: "explain [ssh options...] HOST", DisableFlagParsing: true,
 		RunE: func(cmd *cobra.Command, args []string) error {

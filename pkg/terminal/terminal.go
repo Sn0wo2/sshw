@@ -121,7 +121,7 @@ func Start(cmd *exec.Cmd, size Size) (*Terminal, error) {
 		_ = p.Close()
 		return nil, err
 	}
-	finishStart(p, t)
+	finishStart(p, t, size)
 	return t, nil
 }
 

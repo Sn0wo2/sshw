@@ -9,6 +9,7 @@ type Request struct {
 	Dir       string
 	Command   string
 	Quiet     bool
+	Plain     bool
 	Size      terminal.Size
 	Input     []byte
 	JSON      bool

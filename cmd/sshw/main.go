@@ -97,7 +97,7 @@ func run(args []string) int {
 			var app application
 			app, err = load()
 			if err == nil {
-				code, err = interactive.Run(sshArgs, quiet, app.plugins.Auth(), app.config, app.plugins["renderer"], app.plugins["stats"])
+				code, err = interactive.Run(sshArgs, quiet, app.plugins.Auth(), app.config, app.plugins["renderer"], app.plugins["stats"], app.plugins["session"])
 			}
 		}
 		if err != nil {

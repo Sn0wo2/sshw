@@ -16,10 +16,9 @@ import (
 	"github.com/Sn0wo2/sshw/internal/config"
 	"github.com/Sn0wo2/sshw/internal/credential"
 	"github.com/Sn0wo2/sshw/pkg/plugin"
-	"github.com/Sn0wo2/sshw/pkg/sshconfig"
 )
 
-func Load(host string, cmd *exec.Cmd, quiet bool, auth plugin.Authentication, cfg config.Config) (Expect, error) {
+func Load(host string, quiet bool, auth plugin.Authentication, cfg config.Config) (Expect, error) {
 	e := Expect{quiet: quiet, login: auth.Login}
 	if host == "" {
 		return e, nil
@@ -31,12 +30,13 @@ func Load(host string, cmd *exec.Cmd, quiet bool, auth plugin.Authentication, cf
 		}
 		host = uri.Hostname()
 	}
+	e.host = host
 	e.store = credential.Store(cfg.CredentialCommand)
 	for _, entry := range cfg.Hosts {
 		if entry.Host == "" && entry.HostRegex == "" && entry.HostnameRegex == "" {
 			continue
 		}
-		match, err := e.matches(entry, host, cmd)
+		match, err := e.matches(entry, host)
 		if err != nil {
 			return e, err
 		}
@@ -49,7 +49,7 @@ func Load(host string, cmd *exec.Cmd, quiet bool, auth plugin.Authentication, cf
 	return e, nil
 }
 
-func (e *Expect) matches(entry config.Host, host string, cmd *exec.Cmd) (bool, error) {
+func (e *Expect) matches(entry config.Host, host string) (bool, error) {
 	if entry.Host != "" {
 		match, err := path.Match(strings.ToLower(entry.Host), strings.ToLower(host))
 		if err != nil {
@@ -73,11 +73,7 @@ func (e *Expect) matches(entry config.Host, host string, cmd *exec.Cmd) (bool, e
 		if err != nil {
 			return false, fmt.Errorf("invalid HostnameRegex %q: %w", entry.HostnameRegex, err)
 		}
-		resolved, err := e.resolve(cmd)
-		if err != nil {
-			return false, fmt.Errorf("resolve OpenSSH configuration: %w", err)
-		}
-		return resolved.Hostname != "" && pattern.MatchString(resolved.Hostname), nil
+		return pattern.MatchString(host), nil
 	}
 	return true, nil
 }
@@ -173,7 +169,7 @@ type Expect struct {
 	autoLogin bool
 	quiet     bool
 	store     credential.Store
-	sshConfig *sshconfig.Config
+	host      string
 }
 
 func (e *Expect) HasRemoteRules() bool {
@@ -186,13 +182,6 @@ func (e *Expect) RequiresFreshConnection() bool {
 
 func (e *Expect) ConfigureAskpass(cmd *exec.Cmd) (func(), error) {
 	if e.RequiresFreshConnection() {
-		config, err := e.resolve(cmd)
-		if err != nil {
-			return nil, fmt.Errorf("resolve OpenSSH configuration: %w", err)
-		}
-		if config.ControlPath != "" && config.ControlPath != "none" {
-			return nil, errors.New("automatic credentials require a fresh SSH connection; disable ControlPath")
-		}
 		cmd.Args = slices.Concat(cmd.Args[:1], []string{"-o", "StrictHostKeyChecking=yes", "-o", "ControlPath=none"}, cmd.Args[1:])
 	}
 	if !e.autoLogin {
@@ -206,33 +195,18 @@ type Explanation struct {
 	Rules            []string `json:"rules"`
 	CredentialSource string   `json:"credential_source,omitempty"`
 	HostKeyPolicy    string   `json:"host_key_policy,omitempty"`
-	BlockedReason    string   `json:"blocked_reason,omitempty"`
 }
 
-func (e *Expect) Explain(cmd *exec.Cmd) (Explanation, error) {
-	config, err := e.resolve(cmd)
-	if err != nil {
-		return Explanation{}, err
-	}
-	rules := make([]string, len(e.kinds))
-	copy(rules, e.kinds)
-	result := Explanation{Hostname: config.Hostname, Rules: rules}
+func (e *Expect) Explain() Explanation {
+	result := Explanation{Hostname: e.host, Rules: append([]string{}, e.kinds...)}
 	if e.RequiresFreshConnection() {
 		result.HostKeyPolicy = "strict"
-		if config.ControlPath != "" && config.ControlPath != "none" {
-			result.BlockedReason = "automatic credentials require a fresh SSH connection; disable ControlPath"
-		}
 		result.CredentialSource = "keyring"
 		if len(e.store) > 0 {
 			result.CredentialSource = "external command"
 		}
 	}
-	return result, nil
-}
-
-func (e *Expect) ForceTTY(cmd *exec.Cmd) bool {
-	config, _ := e.resolve(cmd)
-	return config != nil && config.RequestTTY == "force"
+	return result
 }
 
 func (e *Expect) Feed(p []byte, send func([]byte) error, hint func(string) bool) {
@@ -248,16 +222,4 @@ func (e *Expect) Input(p []byte, send func([]byte) error) error {
 		return e.prompt.Input(p, send)
 	}
 	return send(p)
-}
-
-func (e *Expect) resolve(cmd *exec.Cmd) (*sshconfig.Config, error) {
-	if e.sshConfig != nil {
-		return e.sshConfig, nil
-	}
-	resolved, err := sshconfig.Resolve(cmd)
-	if err != nil {
-		return nil, err
-	}
-	e.sshConfig = &resolved
-	return e.sshConfig, nil
 }

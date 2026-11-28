@@ -1,14 +1,17 @@
 package client
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"os"
+	"regexp"
+	"strconv"
 	"sync"
+	"unicode/utf16"
+	"unicode/utf8"
 
-	"github.com/Sn0wo2/sshw/internal/logging"
 	"github.com/Sn0wo2/sshw/internal/session/local"
 	"github.com/Sn0wo2/sshw/internal/session/protocol"
 	"github.com/Sn0wo2/sshw/pkg/terminal"
@@ -18,7 +21,47 @@ type Command struct {
 	Operation string
 	Args      []string
 	Quiet     bool
+	Plain     bool
 	JSON      bool
+}
+
+// The detach key is Ctrl-], reported as byte 29 by consoles in raw mode.
+const detachKey = 29
+
+// Consoles with virtual terminal input under ConPTY report keys as
+// win32-input-mode sequences: ESC [ vkey ; scan ; char ; keyDown ; mods ; repeat _.
+var win32InputSequence = regexp.MustCompile(`^\x1b\[(\d+);(\d+);(\d+);(\d+);(\d+);(\d+)_`)
+
+// detachInput splits a console input chunk at the detach key. Chunks without
+// the detach key are returned verbatim so key sequences survive for the SSH
+// terminal; with the detach key present, everything before it is decoded to
+// the characters the user typed.
+func detachInput(raw []byte) ([]byte, bool) {
+	decoded := make([]byte, 0, len(raw))
+	for i := 0; i < len(raw); {
+		if raw[i] == 0x1b {
+			if match := win32InputSequence.FindSubmatchIndex(raw[i:]); match != nil {
+				code, _ := strconv.Atoi(string(raw[i+match[6] : i+match[7]]))
+				down, _ := strconv.Atoi(string(raw[i+match[8] : i+match[9]]))
+				if down == 1 && code != 0 {
+					if code == detachKey {
+						return decoded, true
+					}
+					if !utf16.IsSurrogate(rune(code)) {
+						decoded = utf8.AppendRune(decoded, rune(code))
+					}
+				}
+				i += match[1]
+				continue
+			}
+		}
+		if raw[i] == detachKey {
+			return decoded, true
+		}
+		decoded = append(decoded, raw[i])
+		i++
+	}
+	return raw, false
 }
 
 func (cmd Command) Run() (int, error) {
@@ -37,6 +80,7 @@ func (cmd Command) Run() (int, error) {
 	switch operation {
 	case "open":
 		request.Args = args[1:]
+		request.Plain = cmd.Plain
 	case "exec":
 		request.Command, request.Args = args[1], args[2:]
 	}
@@ -53,6 +97,11 @@ func (cmd Command) Run() (int, error) {
 	}
 	defer conn.Close()
 	if request.Operation == "attach" {
+		// The notice goes out before the console mode transitions: console
+		// writes after the raw input switch can stall on a wedged conhost.
+		if !cmd.Quiet {
+			fmt.Fprintln(os.Stderr, "sshw: Ctrl-] detaches")
+		}
 		restore, err := terminal.RawInput()
 		if err != nil {
 			return 1, err
@@ -65,9 +114,6 @@ func (cmd Command) Run() (int, error) {
 		return 1, err
 	}
 	if request.Operation == "attach" {
-		if !cmd.Quiet {
-			logging.Logger.Info("Ctrl-] detaches")
-		}
 		var mu sync.Mutex
 		send := func(r protocol.Request) error {
 			mu.Lock()
@@ -80,7 +126,7 @@ func (cmd Command) Run() (int, error) {
 			buf := make([]byte, 4096)
 			for {
 				n, err := os.Stdin.Read(buf)
-				input, _, detach := bytes.Cut(buf[:n], []byte{29})
+				input, detach := detachInput(buf[:n])
 				if len(input) > 0 && send(protocol.Request{Input: input}) != nil {
 					return
 				}

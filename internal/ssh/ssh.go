@@ -4,7 +4,6 @@ import (
 	"errors"
 	"os"
 	"os/exec"
-	"slices"
 	"strings"
 
 	"github.com/Sn0wo2/sshw/internal/config"
@@ -22,12 +21,11 @@ func (args Arguments) Explain(auth plugin.Authentication, cfg config.Config) (ex
 	if !ok {
 		return expect.Explanation{}, errors.New("config explain requires OpenSSH options followed by one destination")
 	}
-	cmd := exec.Command("ssh", args...)
-	rules, err := expect.Load(host, cmd, true, auth, cfg)
+	rules, err := expect.Load(host, true, auth, cfg)
 	if err != nil {
 		return expect.Explanation{}, err
 	}
-	return rules.Explain(cmd)
+	return rules.Explain(), nil
 }
 
 type execution struct {
@@ -49,7 +47,7 @@ func (args Arguments) Run(quiet bool, auth plugin.Authentication, cfg config.Con
 	if term.IsTerminal(int(os.Stdin.Fd())) {
 		return run.terminal()
 	}
-	return run.redirected(rules.ForceTTY(cmd))
+	return run.redirected()
 }
 
 func (args Arguments) Native() (int, error) {
@@ -64,15 +62,22 @@ func runNative(cmd *exec.Cmd) (int, error) {
 }
 
 func (args Arguments) NativeOnly() bool {
-	host, _ := args.destination()
+	host, _ := args.Destination()
 	return host == ""
 }
 
+// PrepareSession builds a persistent session ssh command with a requested
+// remote TTY. An empty command requests the remote shell itself, so
+// RemoteCommand, ForceCommand and non-POSIX hosts behave like plain ssh.
 func (args Arguments) PrepareSession(dir string, quiet bool, command string, auth plugin.Authentication, cfg config.Config) (*exec.Cmd, expect.Expect, func(), error) {
 	if _, ok := args.target(); !ok {
 		return nil, expect.Expect{}, nil, errors.New("session requires OpenSSH options followed by exactly one destination")
 	}
-	cmd := exec.Command("ssh", slices.Concat([]string{"-tt"}, []string(args), []string{command})...)
+	argv := append([]string{"-tt"}, args...)
+	if command != "" {
+		argv = append(argv, command)
+	}
+	cmd := exec.Command("ssh", argv...)
 	cmd.Dir = dir
 	rules, stopAskpass, err := args.configure(cmd, quiet, auth, cfg)
 	if err != nil {
@@ -82,8 +87,8 @@ func (args Arguments) PrepareSession(dir string, quiet bool, command string, aut
 }
 
 func (args Arguments) configure(cmd *exec.Cmd, quiet bool, auth plugin.Authentication, cfg config.Config) (expect.Expect, func(), error) {
-	host, _ := args.destination()
-	rules, err := expect.Load(host, cmd, quiet, auth, cfg)
+	host, _ := args.Destination()
+	rules, err := expect.Load(host, quiet, auth, cfg)
 	if err != nil {
 		return expect.Expect{}, nil, err
 	}
@@ -95,11 +100,11 @@ func (args Arguments) configure(cmd *exec.Cmd, quiet bool, auth plugin.Authentic
 }
 
 func (args Arguments) target() (string, bool) {
-	host, index := args.destination()
+	host, index := args.Destination()
 	return host, host != "" && index == len(args)-1
 }
 
-func (args Arguments) destination() (string, int) {
+func (args Arguments) Destination() (string, int) {
 	host, index := "", len(args)
 	for i := 0; i < len(args); i++ {
 		arg := args[i]

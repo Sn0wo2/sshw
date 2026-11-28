@@ -15,7 +15,6 @@ import (
 	"github.com/Sn0wo2/sshw/internal/config"
 	"github.com/Sn0wo2/sshw/internal/expect"
 	"github.com/Sn0wo2/sshw/pkg/plugin"
-	"github.com/Sn0wo2/sshw/pkg/sshconfig"
 	"github.com/Sn0wo2/sshw/pkg/terminal"
 	"github.com/Sn0wo2/sshw/pkg/utils"
 
@@ -42,7 +41,8 @@ type managed struct {
 var _ plugin.Session = (*managed)(nil)
 
 func (args Arguments) Start(size terminal.Size, stdout, stderr io.Writer, quiet bool, auth plugin.Authentication, cfg config.Config) (plugin.Session, error) {
-	if _, ok := args.target(); !ok || strings.HasPrefix(args[0], "-") {
+	host, index := args.Destination()
+	if host == "" || index != len(args)-1 || index != 0 || strings.HasPrefix(args[0], "-") {
 		return nil, errors.New("managed SSH requires a single destination without command-line options")
 	}
 	if stdout == nil {
@@ -67,10 +67,6 @@ func (args Arguments) Start(size terminal.Size, stdout, stderr io.Writer, quiet 
 			cleanup()
 		}
 	}()
-	resolved, err := sshconfig.Resolve(cmd)
-	if err != nil {
-		return nil, err
-	}
 	background := []string{
 		"-T", "-n", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
 		"-o", "ControlMaster=no", "-o", "ClearAllForwardings=yes",
@@ -80,7 +76,7 @@ func (args Arguments) Start(size terminal.Size, stdout, stderr io.Writer, quiet 
 		background = append(background, "-o", "ControlPath=none")
 	}
 	s := &managed{
-		size: size, initialSize: size, host: plugin.Host{Destination: args[0], Hostname: resolved.Hostname},
+		size: size, initialSize: size, host: plugin.Host{Destination: args[0], Hostname: host},
 		path: cmd.Path, background: append(background, "--", args[0]), done: make(chan struct{}),
 	}
 	if usePTY {

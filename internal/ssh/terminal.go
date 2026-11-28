@@ -56,7 +56,7 @@ func (run execution) terminal() (int, error) {
 	return code, errors.Join(err, flush())
 }
 
-func (run execution) redirected(remoteTTY bool) (int, error) {
+func (run execution) redirected() (int, error) {
 	cmd := run.cmd
 	reader, writer, err := os.Pipe()
 	if err != nil {
@@ -88,9 +88,7 @@ func (run execution) redirected(remoteTTY bool) (int, error) {
 					return errors.New("SSH credential response queue is full")
 				}
 				response := bytes.Clone(secret)
-				if !remoteTTY {
-					response[len(response)-1] = '\n'
-				}
+				response[len(response)-1] = '\n'
 				responses <- response
 				return nil
 			}, nil)
@@ -115,7 +113,6 @@ func (run execution) redirected(remoteTTY bool) (int, error) {
 		}
 	}()
 	go func() {
-		var partial bool
 		buf := make([]byte, 8192)
 		for {
 			n, err := os.Stdin.Read(buf)
@@ -123,7 +120,6 @@ func (run execution) redirected(remoteTTY bool) (int, error) {
 				if input.Send(buf[:n]) != nil {
 					return
 				}
-				partial = buf[n-1] != '\n' && buf[n-1] != '\r'
 			}
 			if err != nil {
 				if !errors.Is(err, io.EOF) {
@@ -131,16 +127,8 @@ func (run execution) redirected(remoteTTY bool) (int, error) {
 					_ = cmd.Process.Kill()
 					return
 				}
-				if !remoteTTY {
-					inputClosed.Store(true)
-					_ = writer.Close()
-					return
-				}
-				eof := []byte{4}
-				if partial {
-					eof = append(eof, 4)
-				}
-				_ = input.Send(eof)
+				inputClosed.Store(true)
+				_ = writer.Close()
 				return
 			}
 		}

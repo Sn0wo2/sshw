@@ -12,7 +12,7 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func finishStart(p pty.Pty, t *Terminal) {
+func finishStart(p pty.Pty, t *Terminal, size Size) {
 	var mu sync.Mutex
 	exited := false
 	wait, stop, resize := t.Wait, t.Stop, t.Resize
@@ -38,7 +38,15 @@ func finishStart(p pty.Pty, t *Terminal) {
 		if exited {
 			return os.ErrProcessDone
 		}
-		return resize(width, height)
+		next := Size{Width: width, Height: height}
+		if next == size {
+			return nil
+		}
+		if err := resize(width, height); err != nil {
+			return err
+		}
+		size = next
+		return nil
 	}
 }
 

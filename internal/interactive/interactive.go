@@ -30,7 +30,10 @@ type Collector interface {
 	Run(context.Context, plugin.Renderer, func(context.Context, string) ([]byte, error)) error
 }
 
-func Run(args ssh.Arguments, quiet bool, auth plugin.Authentication, cfg config.Config, view, metrics plugin.Loaded) (int, error) {
+func Run(args ssh.Arguments, quiet bool, auth plugin.Authentication, cfg config.Config, view, metrics, sessions plugin.Loaded) (int, error) {
+	if code, err, handled := sessionRun(args, quiet, auth, sessions); handled {
+		return code, err
+	}
 	if !view.Enabled || len(args) != 1 || args[0] == "" || args[0][0] == '-' ||
 		!term.IsTerminal(int(os.Stdin.Fd())) || !term.IsTerminal(int(os.Stdout.Fd())) {
 		return args.Run(quiet, auth, cfg)

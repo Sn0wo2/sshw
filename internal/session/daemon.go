@@ -15,7 +15,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Sn0wo2/caelum"
 	"github.com/Sn0wo2/sshw/internal/config"
+	"github.com/Sn0wo2/sshw/internal/logging"
 	"github.com/Sn0wo2/sshw/internal/session/local"
 	"github.com/Sn0wo2/sshw/internal/session/protocol"
 	"github.com/Sn0wo2/sshw/pkg/plugin"
@@ -59,6 +61,7 @@ func Serve(auth plugin.Authentication, loadConfig func() (config.Config, error))
 	defer listener.Close()
 	defer os.Remove(socket)
 	d := daemon{auth: auth, loadConfig: loadConfig, sessions: make(map[string]*session), attached: make(map[*session]bool), listener: listener}
+	logging.Logger.Info("daemon started", caelum.Field{Key: "socket", Value: socket})
 	startup := time.AfterFunc(10*time.Second, func() {
 		d.mu.Lock()
 		defer d.mu.Unlock()
@@ -71,6 +74,7 @@ func Serve(auth plugin.Authentication, loadConfig func() (config.Config, error))
 		if err != nil {
 			handlers.Wait()
 			if errors.Is(err, net.ErrClosed) {
+				logging.Logger.Info("daemon stopped")
 				return nil
 			}
 			return err
@@ -150,14 +154,19 @@ func (d *daemon) handle(conn net.Conn) {
 }
 
 func (d *daemon) session(request protocol.Request) (*session, error) {
+	plain := request.Operation == "open" && request.Plain
 	d.mu.Lock()
 	s := d.sessions[request.ID]
 	d.mu.Unlock()
 	if s != nil {
+		if request.Operation == "open" && s.plain != plain {
+			logging.Logger.Warn("session shell mode mismatch", caelum.Field{Key: "id", Value: request.ID}, caelum.Field{Key: "plain", Value: s.plain})
+			return nil, errors.New("session ID belongs to a session with a different shell mode")
+		}
 		return s, nil
 	}
 	if request.Operation != "open" && request.Operation != "exec" {
-		return nil, errors.New("session not found")
+		return nil, fmt.Errorf("%s: session %q not found", request.Operation, request.ID)
 	}
 	if !filepath.IsAbs(request.Dir) {
 		return nil, errors.New("session requires an absolute working directory")
@@ -173,20 +182,32 @@ func (d *daemon) session(request protocol.Request) (*session, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if s := d.sessions[request.ID]; s != nil {
+		if request.Operation == "open" && s.plain != plain {
+			logging.Logger.Warn("session shell mode mismatch", caelum.Field{Key: "id", Value: request.ID}, caelum.Field{Key: "plain", Value: s.plain})
+			return nil, errors.New("session ID belongs to a session with a different shell mode")
+		}
 		return s, nil
 	}
-	s, err = newSession(args, request.Dir, request.Size, request.Quiet, d.auth, cfg)
+	s, err = newSession(args, request.Dir, request.Size, request.Quiet, d.auth, cfg, plain)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("start OpenSSH session %q (plain shell: %t): %w", request.ID, plain, err)
 	}
 	d.sessions[request.ID] = s
+	logging.Logger.Info("session opened", caelum.Field{Key: "id", Value: request.ID}, caelum.Field{Key: "plain", Value: plain})
 	go func() {
 		<-s.finished
+		code, err := s.status()
+		if err != nil {
+			logging.Logger.Warn("session failed", caelum.Field{Key: "id", Value: request.ID}, caelum.Field{Key: "error", Value: err})
+		} else {
+			logging.Logger.Info("session finished", caelum.Field{Key: "id", Value: request.ID}, caelum.Field{Key: "code", Value: code})
+		}
 		time.AfterFunc(30*time.Second, func() {
 			d.mu.Lock()
 			defer d.mu.Unlock()
 			if d.sessions[request.ID] == s {
 				delete(d.sessions, request.ID)
+				logging.Logger.Info("session removed", caelum.Field{Key: "id", Value: request.ID})
 			}
 			d.stopIfIdle()
 		})
@@ -307,7 +328,9 @@ func (d *daemon) attach(s *session, request protocol.Request, scanner *bufio.Sca
 	d.mu.Lock()
 	d.attached[s] = true
 	d.mu.Unlock()
+	logging.Logger.Info("session attached", caelum.Field{Key: "id", Value: request.ID})
 	defer func() {
+		logging.Logger.Info("session detached", caelum.Field{Key: "id", Value: request.ID})
 		d.mu.Lock()
 		delete(d.attached, s)
 		d.mu.Unlock()

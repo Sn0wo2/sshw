@@ -12,7 +12,7 @@ import (
 	"github.com/aymanbagabas/go-pty"
 )
 
-func finishStart(p pty.Pty, t *Terminal) {
+func finishStart(p pty.Pty, t *Terminal, _ Size) {
 	unix := p.(pty.UnixPty)
 	_ = unix.Slave().Close()
 	t.ReadWriteCloser = unix.Master()

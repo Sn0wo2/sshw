@@ -72,6 +72,7 @@ type session struct {
 	mu       sync.Mutex
 	changed  chan struct{}
 	finished chan struct{}
+	plain    bool
 	history  []byte
 	capture  *commandOutput
 	base     int64
@@ -82,10 +83,20 @@ type session struct {
 	err      error
 }
 
-func newSession(args []string, dir string, size terminal.Size, quiet bool, auth plugin.Authentication, cfg config.Config) (*session, error) {
-	ready := ":sshw:" + rand.Text() + ":"
-	cmd, e, stopAskpass, err := ssh.Arguments(args).PrepareSession(dir, quiet,
-		"PS1='sshw$ ' PS2='> ' ENV=; export PS1 PS2 ENV; printf '%s' '"+ready+"'; exec sh -i", auth, cfg)
+// newSession starts a persistent ssh process. Plain sessions run OpenSSH
+// without an injected remote command, so OpenSSH owns the remote shell;
+// they reject command execution. Legacy sessions bootstrap a POSIX shell
+// for the marker based exec protocol.
+func newSession(args []string, dir string, size terminal.Size, quiet bool, auth plugin.Authentication, cfg config.Config, plain bool) (*session, error) {
+	ready := ""
+	if !plain {
+		ready = ":sshw:" + rand.Text() + ":"
+	}
+	command := ""
+	if !plain {
+		command = "PS1='sshw$ ' PS2='> ' ENV=; export PS1 PS2 ENV; printf '%s' '" + ready + "'; exec sh -i"
+	}
+	cmd, e, stopAskpass, err := ssh.Arguments(args).PrepareSession(dir, quiet, command, auth, cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -94,7 +105,8 @@ func newSession(args []string, dir string, size terminal.Size, quiet bool, auth 
 		stopAskpass()
 		return nil, err
 	}
-	s := &session{terminal: t, input: terminal.Input{Writer: t}, changed: make(chan struct{}), finished: make(chan struct{})}
+	s := &session{terminal: t, changed: make(chan struct{}), finished: make(chan struct{}), plain: plain, ready: plain}
+	s.input.Writer = t
 	go func() {
 		defer stopAskpass()
 		s.pump(ready, e)
@@ -178,6 +190,9 @@ var (
 func cleanOutput(p []byte) []byte { return terminalControls.ReplaceAll(p, nil) }
 
 func (s *session) execute(ctx context.Context, command string) ([]byte, int, error) {
+	if s.plain {
+		return nil, 1, errors.New("exec is rejected on plain shell sessions")
+	}
 	if !s.control.TryLock() {
 		return nil, 1, errSessionBusy
 	}
