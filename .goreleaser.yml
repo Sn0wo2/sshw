@@ -1,0 +1,141 @@
+version: 2
+
+builds:
+  - id: sshw
+    main: ./cmd/sshw
+    binary: sshw
+    env: &env
+      - CGO_ENABLED=0
+    goarch: &goarch
+      - amd64
+      - arm64
+    goamd64: &goamd64
+      - v1
+      - v3
+    flags: &flags
+      - -mod=readonly
+      - -trimpath
+    ldflags: &ldflags
+      - -s -w
+
+  - id: sshw-transformer
+    main: ./cmd/sshw-transformer
+    binary: sshw-transformer
+    env: *env
+    goarch: *goarch
+    goamd64: *goamd64
+    flags: *flags
+    ldflags: *ldflags
+
+archives:
+  - id: cli
+    formats: [tar.gz]
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+    files:
+      - LICENSE
+
+scoops:
+  - description: OpenSSH wrapper and SSH client configuration transformer
+    homepage: https://github.com/Sn0wo2/sshw
+    license: Apache-2.0
+    skip_upload: auto
+    repository:
+      owner: Sn0wo2
+      name: sshw
+    directory: bucket
+
+winget:
+  - publisher: Sn0wo2
+    package_identifier: Sn0wo2.sshw
+    short_description: OpenSSH wrapper and SSH client configuration transformer
+    homepage: https://github.com/Sn0wo2/sshw
+    publisher_url: https://github.com/Sn0wo2
+    publisher_support_url: https://github.com/Sn0wo2/sshw/issues
+    license: Apache-2.0
+    license_url: https://github.com/Sn0wo2/sshw/blob/main/LICENSE
+    skip_upload: '{{ if index .Env "WINGET_TOKEN" }}auto{{ else }}true{{ end }}'
+    repository:
+      owner: Sn0wo2
+      name: winget-pkgs
+      token: '{{ index .Env "WINGET_TOKEN" }}'
+      pull_request:
+        enabled: true
+        base:
+          owner: microsoft
+          name: winget-pkgs
+          branch: master
+
+chocolateys:
+  - project_url: https://github.com/Sn0wo2/sshw
+    project_source_url: https://github.com/Sn0wo2/sshw
+    package_source_url: https://github.com/Sn0wo2/sshw/blob/main/.goreleaser.yml
+    bug_tracker_url: https://github.com/Sn0wo2/sshw/issues
+    license_url: https://github.com/Sn0wo2/sshw/blob/main/LICENSE
+    owners: Sn0wo2
+    authors: Sn0wo2
+    summary: OpenSSH wrapper and SSH client configuration transformer
+    description: Installs sshw and sshw-transformer. sshw uses the OpenSSH client installed on the system.
+    tags: ssh openssh cli
+    release_notes: https://github.com/Sn0wo2/sshw/releases/tag/{{ .Tag }}
+    api_key: '{{ if not .Prerelease }}{{ index .Env "CHOCOLATEY_API_KEY" }}{{ end }}'
+
+dockers_v2:
+  - images:
+      - ghcr.io/sn0wo2/{{ .ProjectName }}
+    tags:
+      - "v{{ .Version }}"
+      - "{{ if not .Prerelease }}latest{{ end }}"
+      - "beta-latest"
+    flags:
+      - '{{ if eq (index .Env "GITHUB_ACTIONS") "true" }}--cache-from=type=gha,version=2,scope={{ .ProjectName }}{{ end }}'
+      - '{{ if eq (index .Env "GITHUB_ACTIONS") "true" }}--cache-to=type=gha,version=2,mode=max,scope={{ .ProjectName }},ignore-error=true{{ end }}'
+    labels:
+      org.opencontainers.image.title: "{{ .ProjectName }}"
+      org.opencontainers.image.source: "https://github.com/Sn0wo2/{{ .ProjectName }}"
+      org.opencontainers.image.url: "https://github.com/Sn0wo2/{{ .ProjectName }}"
+      org.opencontainers.image.licenses: "Apache-2.0"
+      org.opencontainers.image.version: "{{ .Version }}"
+      org.opencontainers.image.revision: "{{ .Commit }}"
+      org.opencontainers.image.created: "{{ .Date }}"
+
+snapshot:
+  version_template: "{{ .Version }}-next"
+
+changelog:
+  use: github
+  groups:
+    - title: 「Features」
+      regexp: "^.*feat(?:\\([^)]+\\))?:+.*$"
+    - title: 「Bug Fixes」
+      regexp: "^.*fix(?:\\([^)]+\\))?:+.*$"
+      order: 1
+    - title: 「Performance Improvements」
+      regexp: "^.*perf(?:\\([^)]+\\))?:+.*$"
+      order: 2
+    - title: 「Documentation」
+      regexp: "^.*docs(?:\\([^)]+\\))?:+.*$"
+      order: 3
+    - title: 「Maintenance & Chores」
+      regexp: "^.*chore(?:\\([^)]+\\))?:+.*$"
+      order: 4
+    - title: 「Code Refactoring」
+      regexp: "^.*refactor(?:\\([^)]+\\))?:+.*$"
+      order: 5
+    - title: 「Tests」
+      regexp: "^.*test(?:\\([^)]+\\))?:+.*$"
+      order: 6
+    - title: 「Dependency Updates」
+      regexp: "^.*deps(?:\\([^)]+\\))?:+.*$"
+      order: 7
+    - title: 「Others」
+      order: 999
+
+release:
+  prerelease: auto
+  replace_existing_artifacts: true
+  header: |
+    {{ if .Prerelease }}
+    > ⚠️ **WARNING: This is a pre-release version and is not recommended for production use.**
+    {{ end }}
