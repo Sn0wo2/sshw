@@ -13,9 +13,8 @@
 
 # Code coverage profiles and other test artifacts
 *.out
-coverage.html
-coverage.txt
-coverage.xml
+coverage.*
+!coverage.go
 *.coverprofile
 profile.cov
 
@@ -30,8 +29,10 @@ go.work.sum
 .env
 
 # Editor/IDE
-# .idea/
-# .vscode/
+.idea/
+.vscode/
 
-# RTK command output cache
+/dist/
+/sshw
+/sshw-transformer
 /rtk/
