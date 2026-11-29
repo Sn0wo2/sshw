@@ -31,24 +31,20 @@ type pluginConfig struct {
 	settings map[string]any
 	format   string
 	id       string
-	present  bool
 }
 
 func (c Config) Plugin(id string) plugin.Config {
-	settings, present := c.Plugins[id]
-	return pluginConfig{settings: settings, format: c.pluginFormat, id: id, present: present}
+	return pluginConfig{settings: c.Plugins[id], format: c.pluginFormat, id: id}
 }
 
 func (c pluginConfig) Enabled() (bool, bool, error) {
-	if !c.present {
-		return false, false, nil
-	}
 	value, ok := c.settings["Enabled"]
-	if _, lower := c.settings["enabled"]; lower {
+	if lower, exists := c.settings["enabled"]; exists {
 		if ok {
 			return false, false, fmt.Errorf("plugin %q needs a single boolean Enabled field", c.id)
 		}
-		value, ok = c.settings["enabled"]
+
+		value, ok = lower, true
 	}
 	if !ok {
 		return false, false, nil
@@ -61,7 +57,7 @@ func (c pluginConfig) Enabled() (bool, bool, error) {
 }
 
 func (c pluginConfig) Decode(dst any) error {
-	if !c.present || c.settings == nil {
+	if len(c.settings) == 0 {
 		return nil
 	}
 	settings := maps.Clone(c.settings)
