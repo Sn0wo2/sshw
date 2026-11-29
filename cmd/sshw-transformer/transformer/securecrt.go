@@ -3,8 +3,10 @@ package transformer
 import (
 	"fmt"
 	"io"
+	"path"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 type secureCRTFormat struct{}
@@ -14,8 +16,7 @@ func (secureCRTFormat) Parse(input io.Reader) (Targets, error) {
 	if err != nil {
 		return nil, err
 	}
-	var protocol, host, user, port string
-	hasSSHKey := false
+	var protocol, host, user, port, identity string
 	skip := 0
 	for line := range strings.SplitSeq(text, "\n") {
 		if skip > 0 {
@@ -39,7 +40,7 @@ func (secureCRTFormat) Parse(input io.Reader) (Targets, error) {
 		case `s:"username"`:
 			user = value
 		case `s:"identity filename v2"`:
-			hasSSHKey = hasSSHKey || value != ""
+			identity = value
 		case `d:"[ssh2] port"`:
 			port = value
 		case `z:"description"`:
@@ -49,7 +50,7 @@ func (secureCRTFormat) Parse(input io.Reader) (Targets, error) {
 			}
 		}
 	}
-	if !strings.EqualFold(protocol, "SSH2") && (protocol != "" || port == "" && !hasSSHKey) {
+	if !strings.EqualFold(protocol, "SSH2") && (protocol != "" || port == "" && identity == "") {
 		return nil, nil
 	}
 	if host == "" {
@@ -66,6 +67,12 @@ func (secureCRTFormat) Parse(input io.Reader) (Targets, error) {
 	if err != nil {
 		return nil, err
 	}
+	if identity != "" {
+		if !secureCRTIdentityPath(identity) {
+			return nil, fmt.Errorf("SecureCRT SSH2 session %q has an unsupported identity path", host)
+		}
+		options["identityfile"] = []string{identity}
+	}
 	return Targets{{Name: uniqueName(nil, "", host), Options: options}}, nil
 }
 
@@ -73,9 +80,30 @@ func (secureCRTFormat) Marshal(targets Targets) ([]byte, error) {
 	if len(targets) != 1 || !representable(targets[0].Name) {
 		return nil, fmt.Errorf("a SecureCRT session INI requires exactly one concrete SSH target")
 	}
-	host, user, port, err := targets[0].siteFields()
+	target := targets[0]
+	if route := target.activeRoute(); route != "" {
+		return nil, fmt.Errorf("SecureCRT session %q: cannot export %s", target.Name, route)
+	}
+	host, user, port, err := target.siteFields()
 	if err != nil {
 		return nil, err
 	}
-	return fmt.Appendf(nil, "D:\"Is Session\"=00000001\r\nS:\"Protocol Name\"=SSH2\r\nS:\"Hostname\"=%s\r\nS:\"Username\"=%s\r\nD:\"[SSH2] Port\"=%08x\r\n", host, user, port), nil
+	output := fmt.Appendf(nil, "D:\"Is Session\"=00000001\r\nS:\"Protocol Name\"=SSH2\r\nS:\"Hostname\"=%s\r\nS:\"Username\"=%s\r\nD:\"[SSH2] Port\"=%08x\r\n", host, user, port)
+	if identities := target.Options["identityfile"]; len(identities) != 0 {
+		if len(identities) != 1 || !secureCRTIdentityPath(identities[0]) {
+			return nil, fmt.Errorf("SecureCRT session %q requires a single literal absolute identity path", target.Name)
+		}
+		output = fmt.Appendf(output, "D:\"Use Global Public Key\"=00000000\r\nS:\"Identity Filename V2\"=%s\r\n", identities[0])
+	}
+	return output, nil
+}
+
+func secureCRTIdentityPath(identity string) bool {
+	if strings.TrimSpace(identity) != identity || strings.ContainsFunc(identity, unicode.IsControl) ||
+		strings.ContainsAny(identity, `%"`) || strings.Contains(identity, "${") || strings.Contains(identity, "-----BEGIN ") {
+		return false
+	}
+	return path.IsAbs(identity) || strings.HasPrefix(identity, `\\`) ||
+		len(identity) > 3 && (identity[0]|32) >= 'a' && (identity[0]|32) <= 'z' &&
+			identity[1] == ':' && (identity[2] == '\\' || identity[2] == '/')
 }

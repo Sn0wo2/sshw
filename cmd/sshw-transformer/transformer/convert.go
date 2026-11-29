@@ -121,6 +121,9 @@ func resolveHosts(blocks Targets) (Targets, error) {
 				options["proxyjump"] = jump
 			}
 			if command := blocks[i].Options["proxycommand"]; len(command) != 0 && len(options["proxycommand"]) == 0 {
+				if strings.EqualFold(first(options, "proxyjump"), "none") && !strings.EqualFold(command[0], "none") {
+					return nil, fmt.Errorf("host %q: cannot flatten ProxyJump none combined with ProxyCommand", name)
+				}
 				if jump := first(options, "proxyjump"); len(options["proxyjump"]) == 0 || strings.EqualFold(jump, "none") {
 					options["proxycommand"] = command
 				}

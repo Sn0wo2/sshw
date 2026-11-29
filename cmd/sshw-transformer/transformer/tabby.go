@@ -47,6 +47,7 @@ func (tabbyFormat) Parse(input io.Reader) (Targets, error) {
 	taken := map[string]int{}
 	position := map[string]int{}
 	profiles := map[string]string{}
+	profileNames := map[string]string{}
 	explicitIDs := map[string]string{}
 	jumps := map[string]string{}
 	groups := make(map[string]map[string]yaml.Node, len(document.Groups))
@@ -103,7 +104,23 @@ func (tabbyFormat) Parse(input io.Reader) (Targets, error) {
 		if fallback == "" {
 			fallback = "ssh"
 		}
-		name := uniqueName(taken, profile.Name, fallback)
+		alias := strings.Map(func(c rune) rune {
+			if invalidJumpCharacter(c) {
+				return '-'
+			}
+			return c
+		}, firstNonempty(strings.TrimSpace(profile.Name), fallback))
+		if strings.HasPrefix(alias, "-") || strings.EqualFold(alias, "none") {
+			alias = "ssh-" + alias
+		}
+		name := uniqueName(taken, alias, "ssh")
+		if label := strings.TrimSpace(profile.Name); label != "" {
+			if _, exists := profileNames[label]; exists {
+				profileNames[label] = ""
+			} else {
+				profileNames[label] = name
+			}
+		}
 		if host == "" {
 			host = name
 		}
@@ -162,13 +179,16 @@ func (tabbyFormat) Parse(input io.Reader) (Targets, error) {
 			}
 		}
 		if !exists {
+			resolved, exists = profileNames[jump]
+			if exists && resolved == "" {
+				return nil, fmt.Errorf("Tabby profile %q references an ambiguous SSH jump profile name %q", name, jump)
+			}
+		}
+		if !exists {
 			if _, isName := taken[jump]; !isName {
 				return nil, fmt.Errorf("Tabby profile %q references a missing SSH jump profile %q", name, jump)
 			}
 			resolved = jump
-		}
-		if strings.EqualFold(resolved, "none") {
-			return nil, fmt.Errorf("Tabby profile %q references an SSH jump profile with reserved alias %q", name, resolved)
 		}
 		targets[position[name]].Options["proxyjump"] = []string{resolved}
 	}
@@ -219,10 +239,19 @@ func (tabbyFormat) Marshal(targets Targets) ([]byte, error) {
 			item.Options.Port = number
 		}
 		item.Options.PrivateKeys = target.Options["identityfile"]
-		if command := first(target.Options, "proxycommand"); !strings.EqualFold(strings.TrimSpace(command), "none") {
+		if command := first(target.Options, "proxycommand"); strings.TrimSpace(command) != "" && !strings.EqualFold(strings.TrimSpace(command), "none") {
+			if strings.ContainsRune(command, '%') {
+				return nil, fmt.Errorf("Tabby profile %q cannot preserve OpenSSH ProxyCommand percent tokens", target.Name)
+			}
 			item.Options.ProxyCommand = command
 		}
 		if jump := first(target.Options, "proxyjump"); jump != "" && !strings.EqualFold(jump, "none") {
+			if item.Options.ProxyCommand != "" {
+				return nil, fmt.Errorf("Tabby profile %q cannot export both ProxyJump and ProxyCommand", target.Name)
+			}
+			if strings.ContainsFunc(jump, invalidJumpCharacter) || strings.HasPrefix(jump, "-") {
+				return nil, fmt.Errorf("Tabby profile %q requires a single unqualified SSH jump profile", target.Name)
+			}
 			if _, isTarget := names[jump]; !isTarget {
 				return nil, fmt.Errorf("Tabby profile %q references a jump profile %q that is not exported", target.Name, jump)
 			}

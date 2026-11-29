@@ -5,7 +5,6 @@ import (
 	"io"
 	"maps"
 	"net"
-	"regexp"
 	"slices"
 	"strings"
 )
@@ -169,7 +168,7 @@ func (openSSHFormat) Marshal(targets Targets) ([]byte, error) {
 				}
 				keyword, core := opensshKeywords[key]
 				if !core {
-					if !validSSHOption(key, first(target.Options, "ignoreunknown")) {
+					if !validSSHOption(key) {
 						return nil, fmt.Errorf("target %q has invalid OpenSSH option %q", target.Name, key)
 					}
 					keyword = key
@@ -224,34 +223,17 @@ func sshTokens(args string) ([]string, int, error) {
 	return tokens, end, nil
 }
 
-func validSSHOption(key, ignored string) bool {
+func validSSHOption(key string) bool {
 	switch key {
 	case "", "host", "match", "include":
 		return false
 	}
-	extension := false
 	for _, c := range key {
 		if (c < 'a' || c > 'z') && (c < '0' || c > '9') {
 			if c != '-' && c != '_' && c != '.' {
 				return false
 			}
-			extension = true
 		}
 	}
-	if !extension {
-		return true
-	}
-	matched := false
-	wildcards := strings.NewReplacer(`\*`, `.*`, `\?`, `.`)
-	for entry := range strings.SplitSeq(strings.ToLower(ignored), ",") {
-		pattern, excluded := strings.CutPrefix(entry, "!")
-		ok, err := regexp.MatchString("^"+wildcards.Replace(regexp.QuoteMeta(pattern))+"$", key)
-		if err == nil && ok {
-			if excluded {
-				return false
-			}
-			matched = true
-		}
-	}
-	return matched
+	return true
 }

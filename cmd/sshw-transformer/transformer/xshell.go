@@ -60,6 +60,9 @@ func (xshellFormat) Marshal(targets Targets) ([]byte, error) {
 	if len(targets) != 1 || !representable(targets[0].Name) {
 		return nil, fmt.Errorf("an Xshell .xsh file requires exactly one concrete SSH target")
 	}
+	if route := targets[0].activeRoute(); route != "" {
+		return nil, fmt.Errorf("Xshell session %q: cannot export %s", targets[0].Name, route)
+	}
 	host, user, port, err := targets[0].siteFields()
 	if err != nil {
 		return nil, err

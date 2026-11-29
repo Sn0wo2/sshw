@@ -53,7 +53,7 @@ func (termiusFormat) Marshal(targets Targets) ([]byte, error) {
 		if alias == "" {
 			continue
 		}
-		if command := first(target.Options, "proxycommand"); command != "" && !strings.EqualFold(command, "none") {
+		if command := strings.TrimSpace(first(target.Options, "proxycommand")); command != "" && !strings.EqualFold(command, "none") {
 			return nil, fmt.Errorf("Termius host %q: ProxyCommand import is not supported by this exporter", alias)
 		}
 		host, user, _, err := target.siteFields()
@@ -70,19 +70,16 @@ func (termiusFormat) Marshal(targets Targets) ([]byte, error) {
 			}
 			options["identityfile"] = append(options["identityfile"], path)
 		}
-		if jump := first(target.Options, "proxyjump"); jump != "" {
-			if mapped := aliases[jump]; mapped != "" {
-				jump = mapped
-			} else {
-				chain := strings.Split(jump, ",")
-				for i, part := range chain {
-					if mapped := aliases[part]; mapped != "" {
-						chain[i] = mapped
-					}
-				}
-				jump = strings.Join(chain, ",")
-			}
+		if jump := first(target.Options, "proxyjump"); strings.EqualFold(jump, "none") {
 			options["proxyjump"] = []string{jump}
+		} else if jump != "" {
+			chain := strings.Split(jump, ",")
+			for i, part := range chain {
+				if mapped := aliases[part]; mapped != "" {
+					chain[i] = mapped
+				}
+			}
+			options["proxyjump"] = []string{strings.Join(chain, ",")}
 		}
 		hosts = append(hosts, Target{Name: alias, Options: options})
 	}

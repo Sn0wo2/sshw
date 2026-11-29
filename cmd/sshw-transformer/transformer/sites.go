@@ -58,9 +58,13 @@ func (f sitesFormat) Parse(input io.Reader) (Targets, error) {
 		}
 		key, value = strings.ToLower(strings.Trim(strings.TrimSpace(key), `"`)), strings.TrimSpace(value)
 		switch key {
-		case "hostname", "username", "protocol", "portnumber", "fsprotocol":
+		case "hostname", "username", "protocol", "portnumber", "fsprotocol", "proxymethod":
+		case "proxytype":
+			if f.source == "winscp" {
+				continue
+			}
 		default:
-			if f.source != "winscp" || !(strings.HasPrefix(key, "tunnel") || key == "proxymethod") {
+			if f.source != "winscp" || !strings.HasPrefix(key, "tunnel") {
 				continue
 			}
 		}
@@ -74,7 +78,7 @@ func (f sitesFormat) Parse(input io.Reader) (Targets, error) {
 			} else if len(value) >= 2 && value[0] == '"' && value[len(value)-1] == '"' {
 				value = unquote.Replace(value[1 : len(value)-1])
 			} else {
-				if strings.HasPrefix(key, "tunnel") || key == "proxymethod" {
+				if strings.HasPrefix(key, "tunnel") || key == "proxymethod" || key == "proxytype" {
 					return nil, fmt.Errorf("%s: unsupported registry value for %s", f.source, key)
 				}
 				continue
@@ -127,6 +131,10 @@ func (f sitesFormat) Parse(input io.Reader) (Targets, error) {
 			if jump != "" {
 				options["proxyjump"] = []string{jump}
 			}
+		} else if method := entry.fields["proxymethod"]; method != "" && method != "0" {
+			return nil, fmt.Errorf("%s site %q: unsupported ProxyMethod %q", f.source, entry.name, method)
+		} else if legacy := entry.fields["proxytype"]; method == "" && legacy != "" && legacy != "0" {
+			return nil, fmt.Errorf("%s site %q: unsupported ProxyType %q", f.source, entry.name, legacy)
 		}
 		name := uniqueName(taken, entry.name, host)
 		targets = append(targets, Target{Name: name, Options: options})
@@ -224,12 +232,12 @@ func (f sitesFormat) Marshal(targets Targets) ([]byte, error) {
 	}
 	quote := strings.NewReplacer(`\`, `\\`, `"`, `\"`)
 	winscp := f.source == "winscp"
-	var endpoints map[string]map[string][]string
+	var endpoints map[string]Target
 	if winscp {
-		endpoints = make(map[string]map[string][]string, len(targets))
+		endpoints = make(map[string]Target, len(targets))
 		for _, target := range targets {
 			if representable(target.Name) {
-				endpoints[target.Name] = target.Options
+				endpoints[target.Name] = target
 			}
 		}
 	}
@@ -238,6 +246,9 @@ func (f sitesFormat) Marshal(targets Targets) ([]byte, error) {
 		if !representable(target.Name) {
 			continue
 		}
+		if route := target.activeRoute(); !winscp && route != "" {
+			return nil, fmt.Errorf("%s site %q: cannot export %s", f.source, target.Name, route)
+		}
 		host, user, number, err := target.siteFields()
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", f.source, err)
@@ -245,13 +256,13 @@ func (f sitesFormat) Marshal(targets Targets) ([]byte, error) {
 		var jumpHost, jumpUser string
 		var jumpPort uint64
 		if winscp {
-			jump, command := first(target.Options, "proxyjump"), first(target.Options, "proxycommand")
+			jump, command := strings.TrimSpace(first(target.Options, "proxyjump")), strings.TrimSpace(first(target.Options, "proxycommand"))
 			if command != "" && !strings.EqualFold(command, "none") {
 				return nil, fmt.Errorf("winscp site %q: exporting ProxyCommand is not supported", target.Name)
 			}
 			if jump != "" && !strings.EqualFold(jump, "none") {
-				if command != "" {
-					return nil, fmt.Errorf("winscp site %q: cannot export combined ProxyJump and ProxyCommand", target.Name)
+				if strings.ContainsRune(jump, ',') {
+					return nil, fmt.Errorf("winscp site %q: cannot export a ProxyJump chain", target.Name)
 				}
 				if user, addr, ok := strings.Cut(jump, "@"); ok {
 					jumpUser, jump = user, addr
@@ -268,14 +279,17 @@ func (f sitesFormat) Marshal(targets Targets) ([]byte, error) {
 					jumpHost, jumpPortText = host, port
 				}
 				if endpoint, exists := endpoints[jumpHost]; exists {
-					if host := first(endpoint, "hostname"); host != "" {
+					if endpoint.activeRoute() != "" {
+						return nil, fmt.Errorf("winscp site %q: cannot export a jump profile %q that uses another route", target.Name, jumpHost)
+					}
+					if host := first(endpoint.Options, "hostname"); host != "" {
 						jumpHost = host
 					}
 					if jumpUser == "" {
-						jumpUser = first(endpoint, "user")
+						jumpUser = first(endpoint.Options, "user")
 					}
 					if jumpPortText == "" {
-						jumpPortText = first(endpoint, "port")
+						jumpPortText = first(endpoint.Options, "port")
 					}
 				}
 				jumpHost, jumpPort, err = winSCPJumpAddress(jumpHost, jumpUser, jumpPortText)

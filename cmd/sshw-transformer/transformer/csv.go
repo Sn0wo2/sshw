@@ -82,6 +82,10 @@ func (csvFormat) Marshal(targets Targets) ([]byte, error) {
 	writer := csv.NewWriter(&output)
 	_ = writer.Write(csvColumns)
 	for _, target := range targets {
+		if command := first(target.Options, "proxycommand"); command != "" && !strings.EqualFold(command, "none") &&
+			strings.EqualFold(first(target.Options, "proxyusefdpass"), "yes") {
+			return nil, fmt.Errorf("CSV target %q: cannot export ProxyUseFdpass", target.Name)
+		}
 		if !representable(target.Name) {
 			continue
 		}

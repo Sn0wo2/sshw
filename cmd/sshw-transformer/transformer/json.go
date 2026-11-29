@@ -60,7 +60,7 @@ func (jsonFormat) Marshal(targets Targets) ([]byte, error) {
 		}
 		for key, values := range target.Options {
 			if _, core := opensshKeywords[key]; !core || len(values) > 1 && key != "identityfile" {
-				if !validSSHOption(key, first(target.Options, "ignoreunknown")) {
+				if !validSSHOption(key) {
 					return nil, fmt.Errorf("target %q has invalid OpenSSH option %q", target.Name, key)
 				}
 				for _, value := range values {
@@ -147,6 +147,15 @@ func parseJSONTargets(input io.Reader, wrappers []string, source string) (Target
 			}
 		}
 		nested, _ := record["ssh_config"].(map[string]any)
+		for _, object := range []map[string]any{record, nested} {
+			if port, exists := object["port"]; exists {
+				switch port.(type) {
+				case string, float64:
+				default:
+					return nil, fmt.Errorf("json record %d has invalid port type", i+1)
+				}
+			}
+		}
 		field := func(trim bool, keys ...string) string {
 			for _, object := range []map[string]any{record, nested} {
 				for _, key := range keys {
@@ -220,12 +229,8 @@ func parseJSONTargets(input io.Reader, wrappers []string, source string) (Target
 				if !ok {
 					return nil, fmt.Errorf("json record %d openssh_options must be an object", i+1)
 				}
-				var ignored string
-				if values, ok := extra["ignoreunknown"].([]any); ok && len(values) != 0 {
-					ignored, _ = values[0].(string)
-				}
 				for key, rawValues := range extra {
-					if !validSSHOption(key, ignored) {
+					if !validSSHOption(key) {
 						return nil, fmt.Errorf("json record %d invalid openssh_options key %q", i+1, key)
 					}
 					values, ok := rawValues.([]any)
