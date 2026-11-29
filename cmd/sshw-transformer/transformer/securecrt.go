@@ -71,6 +71,7 @@ func (secureCRTFormat) Parse(input io.Reader) (Targets, error) {
 	if err != nil {
 		return nil, err
 	}
+
 	if !useGlobalKey && identity != "" {
 		if !secureCRTIdentityPath(identity) {
 			return nil, fmt.Errorf("SecureCRT SSH2 session %q has an unsupported identity path", host)
