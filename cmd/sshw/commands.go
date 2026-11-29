@@ -3,31 +3,67 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"os"
 
 	"github.com/Sn0wo2/sshw/internal/credential"
+	"github.com/Sn0wo2/sshw/internal/session"
 	"github.com/Sn0wo2/sshw/internal/ssh"
 	"github.com/Sn0wo2/sshw/pkg/plugin"
 
 	"github.com/spf13/cobra"
+	"golang.org/x/term"
 )
 
-func newRoot(load func() (application, error), quiet bool) *cobra.Command {
+func newRoot(load func() (application, error), quiet bool, share func(string) error) *cobra.Command {
 	root := &cobra.Command{
-		Use:          "sshw [-q|--quiet] [--ssh-path PATH] [ssh arguments...]",
-		Short:        "Run OpenSSH with optional credentials and a terminal footer",
+		Use:          "sshw [OpenSSH arguments...]",
+		Short:        "OpenSSH with optional live terminal sharing",
 		SilenceUsage: true, SilenceErrors: true,
 		CompletionOptions: cobra.CompletionOptions{DisableDefaultCmd: true},
-		Long: `OpenSSH reads its own SSH configuration. sshw plugin settings live in
-~/.ssh/sshw/config.toml or ~/.ssh/sshw/config.json (TOML takes precedence).
+		Long: `sshw HOST           Open SSH normally.
+sshw share HOST     Open SSH and print a private ticket.
+sshw attach         In a local PTY, enter the ticket to control the same shell.
+sshw revoke         Enter the ticket to end sharing without closing SSH.
 
-Set SSHBinPath globally or for an exact [[Hosts]] alias, or pass
---ssh-path PATH before SSH arguments to override it.
-OpenSSH manages connection multiplexing according to its own configuration.
-
-Credential automation trusts matched prompts; enable it only for trusted hosts.`,
+Share only with trusted agents: they inherit your shell's privileges.
+Use --ssh-path PATH before HOST or share to choose an OpenSSH binary.`,
 		Run: func(cmd *cobra.Command, _ []string) { _ = cmd.Help() },
 	}
 	root.SetHelpCommand(&cobra.Command{Hidden: true})
+	root.AddCommand(&cobra.Command{
+		Use: "share HOST", Short: "Open SSH and print a private ticket", Args: cobra.ExactArgs(1),
+		RunE: func(_ *cobra.Command, args []string) error { return share(args[0]) },
+	})
+
+	for _, action := range []struct{ name, summary string }{
+		{"attach", "Enter a ticket to control the live shell (Ctrl+] detaches)"},
+		{"revoke", "Enter a ticket to end sharing without closing SSH"},
+	} {
+		root.AddCommand(&cobra.Command{
+			Use: action.name, Short: action.summary, Args: cobra.NoArgs,
+			RunE: func(cmd *cobra.Command, _ []string) error {
+				fd := int(os.Stdin.Fd())
+				if !term.IsTerminal(fd) {
+					return fmt.Errorf("sshw %s requires a local terminal; enter the ticket at the hidden prompt", action.name)
+				}
+
+				if _, err := fmt.Fprint(cmd.ErrOrStderr(), "Ticket (hidden): "); err != nil {
+					return err
+				}
+
+				ticket, err := term.ReadPassword(fd)
+				defer clear(ticket)
+
+				_, _ = fmt.Fprintln(cmd.ErrOrStderr())
+
+				if err != nil {
+					return err
+				}
+
+				return session.Attach(ticket, action.name == "revoke", os.Stdin, cmd.OutOrStdout())
+			},
+		})
+	}
 	credentials := &cobra.Command{Use: "credential", Short: "Manage stored credentials"}
 	credentials.AddCommand(&cobra.Command{
 		Use: "set NAME", Args: cobra.ExactArgs(1),

@@ -40,7 +40,7 @@ type managed struct {
 
 var _ plugin.Session = (*managed)(nil)
 
-func (args Arguments) Start(executable string, size terminal.Size, stdout io.Writer, quiet bool, auth plugin.Authentication, cfg config.Config) (*managed, error) {
+func (args Arguments) Start(executable string, size terminal.Size, stdout io.Writer, quiet, share bool, auth plugin.Authentication, cfg config.Config) (*managed, error) {
 	host, index := args.Destination()
 	if host == "" || index != len(args)-1 || index != 0 || strings.HasPrefix(args[0], "-") {
 		return nil, errors.New("managed SSH requires a single destination without command-line options")
@@ -51,7 +51,13 @@ func (args Arguments) Start(executable string, size terminal.Size, stdout io.Wri
 	if !size.Valid() {
 		return nil, errors.New("invalid SSH terminal size")
 	}
+
 	cmd := exec.Command(executable, "-tt", "--", args[0])
+	if share {
+		cmd.Args = slices.Insert(cmd.Args, 2, "-e", "none")
+		auth.Prompt = nil
+	}
+
 	rules, cleanup, err := args.configure(cmd, quiet, auth, cfg)
 	if err != nil {
 		return nil, err
@@ -142,6 +148,7 @@ func (s *managed) Size() (terminal.Size, error) {
 func (s *managed) Host() plugin.Host     { return s.host }
 func (s *managed) Done() <-chan struct{} { return s.lifetime.Done() }
 func (s *managed) Wait() plugin.Exit     { <-s.lifetime.Done(); return s.exit }
+func (s *managed) Stop() error           { return s.pty.Stop() }
 
 func (s *managed) Exec(ctx context.Context, command string) ([]byte, error) {
 	return s.exec(ctx, command, nil)

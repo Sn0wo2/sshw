@@ -75,8 +75,7 @@ func run(args []string) int {
 		return application{plugins: plugins, config: cfg}, nil
 	})
 	quiet := false
-	executable := "ssh"
-	customSSH := false
+	override := ""
 options:
 	for len(args) > 0 {
 		switch {
@@ -88,17 +87,19 @@ options:
 				args = args[1:]
 				path = args[0]
 			}
-			var err error
 			if path == "" {
-				err = errors.New("--ssh-path requires an OpenSSH executable")
-			} else {
-				executable, err = exec.LookPath(path)
+				_ = caelum.Error("sshw", caelum.Err(errors.New("--ssh-path requires an OpenSSH executable")))
+
+				return 1
 			}
+
+			resolved, err := exec.LookPath(path)
 			if err != nil {
 				caelum.Error("sshw", caelum.Err(err))
 				return 1
 			}
-			customSSH = true
+
+			override = resolved
 		default:
 			break options
 		}
@@ -108,57 +109,79 @@ options:
 	if len(args) > 0 {
 		dispatch = args[0]
 	}
-	switch dispatch {
-	case "--help", "credential", "config", "plugin":
-	default:
-		sshArgs := ssh.Arguments(args)
-		var code int
-		var err error
-		if !customSSH {
-			var cfg config.Config
-			cfg, err = readConfig()
-			if err == nil {
-				path := cfg.SSHBinPath
-				host := sshArgs.ExecutableDestination()
+
+	runSSH := func(sshArgs ssh.Arguments, share bool) (int, error) {
+		executable := override
+		if executable == "" {
+			cfg, err := readConfig()
+			if err != nil {
+				return 1, err
+			}
+
+			path := cfg.SSHBinPath
+			if host := sshArgs.ExecutableDestination(); host != "" {
 				for _, entry := range cfg.Hosts {
-					if host != "" && entry.SSHBinPath != "" && strings.EqualFold(entry.Host, host) {
+					if entry.SSHBinPath != "" && strings.EqualFold(entry.Host, host) {
 						path = entry.SSHBinPath
 						break
 					}
 				}
-				if path != "" {
-					executable, err = exec.LookPath(path)
+			}
+
+			executable = "ssh"
+			if path != "" {
+				executable, err = exec.LookPath(path)
+				if err != nil {
+					return 1, err
 				}
 			}
 		}
-		if err != nil {
-			code = 1
-		} else if sshArgs.NativeOnly() {
-			code, err = sshArgs.Native(executable)
-		} else {
-			var app application
-			app, err = load()
-			if err == nil {
-				code, err = interactive.Run(sshArgs, executable, quiet, app.plugins.Auth(), app.config, app.plugins["renderer"], app.plugins["bar"])
-			}
+
+		if !share && sshArgs.NativeOnly() {
+			return sshArgs.Native(executable)
 		}
+
+		app, err := load()
 		if err != nil {
-			caelum.Error("sshw", caelum.Err(err))
-			if code == 0 {
-				code = 1
-			}
+			return 1, err
 		}
-		return code
+
+		return interactive.Run(sshArgs, executable, quiet, share, app.plugins.Auth(), app.config, app.plugins["renderer"], app.plugins["bar"])
 	}
-	if customSSH && dispatch != "--help" {
-		caelum.Error("sshw", caelum.String("error", "--ssh-path applies only to SSH invocations"))
-		return 1
+
+	var (
+		code int
+		err  error
+	)
+
+	switch dispatch {
+	case "", "-h", "--help", "share", "attach", "revoke", "credential", "config", "plugin":
+		if override != "" && dispatch != "share" && dispatch != "-h" && dispatch != "--help" {
+			err = errors.New("--ssh-path applies only to SSH invocations")
+
+			break
+		}
+
+		root := newRoot(load, quiet, func(host string) error {
+			var shareErr error
+
+			code, shareErr = runSSH(ssh.Arguments{host}, true)
+
+			return shareErr
+		})
+		root.SetArgs(args)
+		err = root.Execute()
+	default:
+		code, err = runSSH(ssh.Arguments(args), false)
 	}
-	root := newRoot(load, quiet)
-	root.SetArgs(args)
-	if err := root.Execute(); err != nil {
+
+	if err != nil {
 		caelum.Error("sshw", caelum.Err(err))
-		return 1
+
+		if code == 0 {
+			code = 1
+		}
 	}
-	return 0
+
+	return code
 }
