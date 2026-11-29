@@ -1,0 +1,24 @@
+{
+    "version": "0.1.0",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/Sn0wo2/sshw/releases/download/v0.1.0/sshw_0.1.0_windows_amd64.zip",
+            "bin": [
+                "sshw-transformer.exe",
+                "sshw.exe"
+            ],
+            "hash": "1b714cb8d30e87ef1cbd67e2680835ee60848b328935ed183e6a03203fd6df41"
+        },
+        "arm64": {
+            "url": "https://github.com/Sn0wo2/sshw/releases/download/v0.1.0/sshw_0.1.0_windows_arm64.zip",
+            "bin": [
+                "sshw-transformer.exe",
+                "sshw.exe"
+            ],
+            "hash": "ed04f47540fe92e0c1de9cecd8d08c77aedf7f7e0a498c551cb21b69cb9c6738"
+        }
+    },
+    "homepage": "https://github.com/Sn0wo2/sshw",
+    "license": "Apache-2.0",
+    "description": "OpenSSH wrapper and SSH client configuration transformer"
+}
