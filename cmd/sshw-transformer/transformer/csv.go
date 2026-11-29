@@ -1,6 +1,7 @@
 package transformer
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/csv"
 	"fmt"
@@ -11,15 +12,21 @@ import (
 
 var csvColumns = []string{"name", "hostname", "user", "port", "proxyjump", "proxycommand"}
 
-func ParseCSV(input io.Reader) (Targets, error) {
-	reader := csv.NewReader(input)
+type csvFormat struct{}
+
+func (csvFormat) Parse(input io.Reader) (Targets, error) {
+	stream := bufio.NewReader(input)
+	if prefix, _ := stream.Peek(3); string(prefix) == "\ufeff" {
+		_, _ = stream.Discard(3)
+	}
+	reader := csv.NewReader(stream)
 	header, err := reader.Read()
 	if err != nil {
 		return nil, err
 	}
 	columns := make(map[string]int, len(header))
 	for i, column := range header {
-		column = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(column, "\ufeff")))
+		column = strings.ToLower(strings.TrimSpace(column))
 		if column == "host" {
 			column = "hostname"
 		}
@@ -31,7 +38,7 @@ func ParseCSV(input io.Reader) (Targets, error) {
 	if _, exists := columns["hostname"]; !exists {
 		return nil, fmt.Errorf("CSV requires a hostname column")
 	}
-	taken := make(map[string]struct{})
+	taken := make(map[string]int)
 	var targets Targets
 	for row := 2; ; row++ {
 		record, err := reader.Read()
@@ -57,19 +64,20 @@ func ParseCSV(input io.Reader) (Targets, error) {
 		}
 		for _, key := range csvColumns[4:] {
 			if value := field(key); value != "" {
-				if strings.ContainsFunc(value, unicode.IsControl) {
+				if strings.ContainsFunc(value, func(r rune) bool {
+					return unicode.IsControl(r) && (key != "proxycommand" || r != '\t')
+				}) {
 					return nil, fmt.Errorf("CSV record %d has invalid %s", row, key)
 				}
 				options[key] = []string{value}
 			}
 		}
 		name := uniqueName(taken, field("name"), host)
-		taken[name] = struct{}{}
 		targets = append(targets, Target{Name: name, Options: options})
 	}
 }
 
-func MarshalCSV(targets Targets) ([]byte, error) {
+func (csvFormat) Marshal(targets Targets) ([]byte, error) {
 	var output bytes.Buffer
 	writer := csv.NewWriter(&output)
 	_ = writer.Write(csvColumns)

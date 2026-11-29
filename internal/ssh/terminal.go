@@ -15,7 +15,7 @@ import (
 	"golang.org/x/term"
 )
 
-func (run execution) terminal() (int, error) {
+func (run execution) terminal() (code int, resultErr error) {
 	restore, err := terminal.RawInput()
 	if err != nil {
 		return 1, err
@@ -42,21 +42,21 @@ func (run execution) terminal() (int, error) {
 			return run.rules.Input(p, input.Send)
 		}
 	}
-	out, flush := diagnosticOutput(out)
 	go func() {
 		_, _ = io.Copy(inputWriter(accept), os.Stdin)
 	}()
-	code, err := t.Drain(func(p []byte) error {
-		if _, err := out.Write(p); err != nil {
+	output := diagnosticOutput{out: out}
+	defer func() { resultErr = errors.Join(resultErr, output.flush()) }()
+	return t.Drain(func(p []byte) error {
+		if _, err := output.Write(p); err != nil {
 			return err
 		}
 		run.rules.Feed(p, input.Send, hint)
 		return nil
 	}, drainTimeout)
-	return code, errors.Join(err, flush())
 }
 
-func (run execution) redirected() (int, error) {
+func (run execution) redirected() (code int, resultErr error) {
 	cmd := run.cmd
 	reader, writer, err := os.Pipe()
 	if err != nil {
@@ -95,8 +95,9 @@ func (run execution) redirected() (int, error) {
 			return nil
 		}
 	}
-	stderr, flush := diagnosticOutput(os.Stderr)
-	cmd.Stdout, cmd.Stderr = observe(os.Stdout), observe(stderr)
+	output := diagnosticOutput{out: os.Stderr}
+	defer func() { resultErr = errors.Join(resultErr, output.flush()) }()
+	cmd.Stdout, cmd.Stderr = observe(os.Stdout), observe(&output)
 	if err := cmd.Start(); err != nil {
 		return 1, err
 	}
@@ -147,7 +148,7 @@ func (run execution) redirected() (int, error) {
 	for len(ioErrors) > 0 {
 		waitErr = errors.Join(waitErr, <-ioErrors)
 	}
-	return code, errors.Join(waitErr, flush())
+	return code, waitErr
 }
 
 const drainTimeout = 2 * time.Second

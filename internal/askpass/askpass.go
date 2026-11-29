@@ -15,8 +15,6 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/Sn0wo2/sshw/internal/logging"
-
 	"github.com/Sn0wo2/caelum"
 	"golang.org/x/term"
 )
@@ -41,37 +39,16 @@ func Configure(cmd *exec.Cmd, quiet bool, respond func(string) ([]byte, error)) 
 	cmd.Args = slices.Insert(cmd.Args, 1, "-oKbdInteractiveAuthentication=no")
 	cmd.Env = append(cmd.Environ(), "SSH_ASKPASS="+executable, "SSH_ASKPASS_REQUIRE=force",
 		askpassEnv+"="+listener.Addr().String()+";"+token)
-	go serve(listener, token, quiet, respond)
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			answer(conn, token, quiet, respond)
+		}
+	}()
 	return func() { _ = listener.Close() }, nil
-}
-
-func serve(listener net.Listener, token string, quiet bool, respond func(string) ([]byte, error)) {
-	for {
-		conn, err := listener.Accept()
-		if err != nil {
-			return
-		}
-		answer(conn, token, quiet, respond)
-	}
-}
-
-func answer(conn net.Conn, token string, quiet bool, respond func(string) ([]byte, error)) {
-	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
-	var request askpassRequest
-	if json.NewDecoder(io.LimitReader(conn, 8192)).Decode(&request) != nil ||
-		subtle.ConstantTimeCompare([]byte(request.Token), []byte(token)) != 1 {
-		return
-	}
-	secret, err := respond(request.Prompt)
-	defer clear(secret)
-	if err != nil {
-		if !quiet {
-			logging.Logger.Warn("SSH authentication failed", caelum.Field{Key: "error", Value: err})
-		}
-		return
-	}
-	_ = json.NewEncoder(conn).Encode(secret)
 }
 
 func Handle(args []string) (bool, error) {
@@ -102,6 +79,25 @@ func Handle(args []string) (bool, error) {
 	}
 	_, err = fmt.Fprintln(os.Stdout)
 	return true, err
+}
+
+func answer(conn net.Conn, token string, quiet bool, respond func(string) ([]byte, error)) {
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
+	var request askpassRequest
+	if json.NewDecoder(io.LimitReader(conn, 8192)).Decode(&request) != nil ||
+		subtle.ConstantTimeCompare([]byte(request.Token), []byte(token)) != 1 {
+		return
+	}
+	secret, err := respond(request.Prompt)
+	defer clear(secret)
+	if err != nil {
+		if !quiet {
+			caelum.Warn("SSH authentication failed", caelum.Err(err))
+		}
+		return
+	}
+	_ = json.NewEncoder(conn).Encode(secret)
 }
 
 func requestSecret(address, token, prompt string) ([]byte, error) {

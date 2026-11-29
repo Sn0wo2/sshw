@@ -6,13 +6,15 @@ import (
 	"strings"
 )
 
-func ParseMobaXterm(input io.Reader) (Targets, error) {
+type mobaXtermFormat struct{}
+
+func (mobaXtermFormat) Parse(input io.Reader) (Targets, error) {
 	text, err := readSiteText(input)
 	if err != nil {
 		return nil, err
 	}
 	unescape := strings.NewReplacer("__PERCENT__", "%", "__PIPE__", "|", "__DIEZE__", "#", "__PTVIRG__", ";", "__DBLQUO__", `"`)
-	taken := make(map[string]struct{})
+	taken := make(map[string]int)
 	var targets Targets
 	inBookmarks := false
 	for raw := range strings.SplitSeq(text, "\n") {
@@ -59,13 +61,12 @@ func ParseMobaXterm(input io.Reader) (Targets, error) {
 			return nil, fmt.Errorf("MobaXterm bookmark %q: %w", name, err)
 		}
 		name = uniqueName(taken, unescape.Replace(name), host)
-		taken[name] = struct{}{}
 		targets = append(targets, Target{Name: name, Options: options})
 	}
 	return targets, nil
 }
 
-func MarshalMobaXterm(targets Targets) ([]byte, error) {
+func (mobaXtermFormat) Marshal(targets Targets) ([]byte, error) {
 	output := []byte("[Bookmarks]\r\nSubRep=\r\nImgNum=42\r\n")
 	escape := strings.NewReplacer("%", "__PERCENT__", "|", "__PIPE__", "#", "__DIEZE__", ";", "__PTVIRG__", `"`, "__DBLQUO__")
 	for _, target := range targets {
@@ -78,6 +79,11 @@ func MarshalMobaXterm(targets Targets) ([]byte, error) {
 		}
 		if strings.Contains(target.Name, "=") {
 			return nil, fmt.Errorf("MobaXterm bookmark %q contains an unsupported delimiter", target.Name)
+		}
+		for _, marker := range []string{"__PERCENT__", "__PIPE__", "__DIEZE__", "__PTVIRG__", "__DBLQUO__"} {
+			if strings.Contains(target.Name, marker) || strings.Contains(host, marker) || strings.Contains(user, marker) {
+				return nil, fmt.Errorf("MobaXterm bookmark %q contains reserved marker %s", target.Name, marker)
+			}
 		}
 		output = fmt.Appendf(output, "%s=#109#0%%%s%%%d%%%s", escape.Replace(target.Name), escape.Replace(host), port, escape.Replace(user))
 		output = append(output, "%%-1%-1%%%%%0%0%0%%%-1%0%0%0%%1080%%0%0%1%%0%%%%0%-1%-1%0#MobaFont%10%0%0%%15%236,236,236%30,30,30%180,180,192%0%-1%0%%xterm%-1%0%_Std_Colors_0_%80%24%0%1%-1%<none>%%0%0%-1%-1#0##-1\r\n"...)

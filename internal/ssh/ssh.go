@@ -2,8 +2,10 @@ package ssh
 
 import (
 	"errors"
+	"net/url"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 
 	"github.com/Sn0wo2/sshw/internal/config"
@@ -17,8 +19,8 @@ import (
 type Arguments []string
 
 func (args Arguments) Explain(auth plugin.Authentication, cfg config.Config) (expect.Explanation, error) {
-	host, ok := args.target()
-	if !ok {
+	host, index := args.Destination()
+	if host == "" || index != len(args)-1 {
 		return expect.Explanation{}, errors.New("config explain requires OpenSSH options followed by one destination")
 	}
 	rules, err := expect.Load(host, true, auth, cfg)
@@ -33,8 +35,8 @@ type execution struct {
 	rules expect.Expect
 }
 
-func (args Arguments) Run(quiet bool, auth plugin.Authentication, cfg config.Config) (int, error) {
-	cmd := exec.Command("ssh", args...)
+func (args Arguments) Run(executable string, quiet bool, auth plugin.Authentication, cfg config.Config) (int, error) {
+	cmd := exec.Command(executable, args...)
 	rules, stopAskpass, err := args.configure(cmd, quiet, auth, cfg)
 	if err != nil {
 		return 1, err
@@ -50,15 +52,8 @@ func (args Arguments) Run(quiet bool, auth plugin.Authentication, cfg config.Con
 	return run.redirected()
 }
 
-func (args Arguments) Native() (int, error) {
-	return runNative(exec.Command("ssh", args...))
-}
-
-func runNative(cmd *exec.Cmd) (int, error) {
-	stderr, flush := diagnosticOutput(os.Stderr)
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, stderr
-	code, err := utils.ExitCode(cmd.Run())
-	return code, errors.Join(err, flush())
+func (args Arguments) Native(executable string) (int, error) {
+	return runNative(exec.Command(executable, args...))
 }
 
 func (args Arguments) NativeOnly() bool {
@@ -66,45 +61,21 @@ func (args Arguments) NativeOnly() bool {
 	return host == ""
 }
 
-// PrepareSession builds a persistent session ssh command with a requested
-// remote TTY. An empty command requests the remote shell itself, so
-// RemoteCommand, ForceCommand and non-POSIX hosts behave like plain ssh.
-func (args Arguments) PrepareSession(dir string, quiet bool, command string, auth plugin.Authentication, cfg config.Config) (*exec.Cmd, expect.Expect, func(), error) {
-	if _, ok := args.target(); !ok {
-		return nil, expect.Expect{}, nil, errors.New("session requires OpenSSH options followed by exactly one destination")
-	}
-	argv := append([]string{"-tt"}, args...)
-	if command != "" {
-		argv = append(argv, command)
-	}
-	cmd := exec.Command("ssh", argv...)
-	cmd.Dir = dir
-	rules, stopAskpass, err := args.configure(cmd, quiet, auth, cfg)
-	if err != nil {
-		return nil, expect.Expect{}, nil, err
-	}
-	return cmd, rules, stopAskpass, nil
-}
-
-func (args Arguments) configure(cmd *exec.Cmd, quiet bool, auth plugin.Authentication, cfg config.Config) (expect.Expect, func(), error) {
-	host, _ := args.Destination()
-	rules, err := expect.Load(host, quiet, auth, cfg)
-	if err != nil {
-		return expect.Expect{}, nil, err
-	}
-	stopAskpass, err := rules.ConfigureAskpass(cmd)
-	if err != nil {
-		return expect.Expect{}, nil, err
-	}
-	return rules, stopAskpass, nil
-}
-
-func (args Arguments) target() (string, bool) {
-	host, index := args.Destination()
-	return host, host != "" && index == len(args)-1
-}
-
 func (args Arguments) Destination() (string, int) {
+	return args.destination(true)
+}
+
+func (args Arguments) ExecutableDestination() string {
+	host, _ := args.destination(false)
+	if strings.HasPrefix(host, "ssh://") {
+		if uri, err := url.Parse(host); err == nil {
+			return uri.Hostname()
+		}
+	}
+	return host
+}
+
+func (args Arguments) destination(skipNative bool) (string, int) {
 	host, index := "", len(args)
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
@@ -115,7 +86,7 @@ func (args Arguments) Destination() (string, int) {
 			break
 		} else if strings.HasPrefix(arg, "-") && len(arg) > 1 {
 			for j := 1; j < len(arg); j++ {
-				if strings.ContainsRune("GOQV", rune(arg[j])) {
+				if strings.ContainsRune("QV", rune(arg[j])) || skipNative && strings.ContainsRune("GO", rune(arg[j])) {
 					return "", len(args)
 				}
 				if strings.ContainsRune("BbcDEeFIiJLlmOoPpQRSWw", rune(arg[j])) {
@@ -136,4 +107,27 @@ func (args Arguments) Destination() (string, int) {
 		host = host[strings.LastIndexByte(host, '@')+1:]
 	}
 	return host, index
+}
+
+func runNative(cmd *exec.Cmd) (code int, resultErr error) {
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	if runtime.GOOS == "windows" {
+		output := &diagnosticOutput{out: os.Stderr}
+		defer func() { resultErr = errors.Join(resultErr, output.flush()) }()
+		cmd.Stderr = output
+	}
+	return utils.ExitCode(cmd.Run())
+}
+
+func (args Arguments) configure(cmd *exec.Cmd, quiet bool, auth plugin.Authentication, cfg config.Config) (expect.Expect, func(), error) {
+	host, _ := args.Destination()
+	rules, err := expect.Load(host, quiet, auth, cfg)
+	if err != nil {
+		return expect.Expect{}, nil, err
+	}
+	stopAskpass, err := rules.ConfigureAskpass(cmd)
+	if err != nil {
+		return expect.Expect{}, nil, err
+	}
+	return rules, stopAskpass, nil
 }

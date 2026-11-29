@@ -12,12 +12,6 @@ import (
 	"github.com/aymanbagabas/go-pty"
 )
 
-func finishStart(p pty.Pty, t *Terminal, _ Size) {
-	unix := p.(pty.UnixPty)
-	_ = unix.Slave().Close()
-	t.ReadWriteCloser = unix.Master()
-}
-
 func ReadError(err error) error {
 	if errors.Is(err, syscall.EIO) || errors.Is(err, io.EOF) || errors.Is(err, os.ErrClosed) {
 		return nil
@@ -49,3 +43,9 @@ func WatchSize(initial Size, update func(Size)) func() {
 }
 
 func EnableOutput() func() { return func() {} }
+
+func finishStart(p pty.Pty, t *Terminal, _ Size) {
+	unix := p.(pty.UnixPty)
+	_ = unix.Slave().Close()
+	t.ReadWriteCloser = unix.Master()
+}

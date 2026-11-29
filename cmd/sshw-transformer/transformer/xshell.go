@@ -8,7 +8,9 @@ import (
 	textunicode "golang.org/x/text/encoding/unicode"
 )
 
-func ParseXshell(input io.Reader) (Targets, error) {
+type xshellFormat struct{}
+
+func (xshellFormat) Parse(input io.Reader) (Targets, error) {
 	data, err := readSiteText(input)
 	if err != nil {
 		return nil, err
@@ -54,7 +56,7 @@ func ParseXshell(input io.Reader) (Targets, error) {
 	return Targets{{Name: uniqueName(nil, "", host), Options: options}}, nil
 }
 
-func MarshalXshell(targets Targets) ([]byte, error) {
+func (xshellFormat) Marshal(targets Targets) ([]byte, error) {
 	if len(targets) != 1 || !representable(targets[0].Name) {
 		return nil, fmt.Errorf("an Xshell .xsh file requires exactly one concrete SSH target")
 	}

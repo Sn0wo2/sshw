@@ -8,13 +8,11 @@ import (
 	"unicode"
 )
 
-// Target is one named connection. Option keys are lowercase OpenSSH keywords.
 type Target struct {
 	Name    string
 	Options map[string][]string
 }
 
-// Targets keeps targets in document order.
 type Targets []Target
 
 func (target Target) siteFields() (string, string, uint64, error) {
@@ -35,22 +33,36 @@ func (target Target) siteFields() (string, string, uint64, error) {
 	return host, user, number, nil
 }
 
-func uniqueName(taken map[string]struct{}, name, fallback string) string {
+func uniqueName(taken map[string]int, name, fallback string) string {
 	alias := strings.Join(strings.Fields(name), "-")
 	if alias == "" {
 		alias = fallback
 	}
-	result := alias
-	for suffix := 2; ; suffix++ {
+	alias = strings.Map(func(c rune) rune {
+		if c == '*' || c == '?' || c == '!' {
+			return '-'
+		}
+		return c
+	}, alias)
+	if taken == nil {
+		return alias
+	}
+	next, exists := taken[alias]
+	if !exists {
+		taken[alias] = 2
+		return alias
+	}
+	for suffix := max(2, next); ; suffix++ {
+		result := alias + "-" + strconv.Itoa(suffix)
 		if _, exists := taken[result]; !exists {
+			taken[alias], taken[result] = suffix+1, 2
 			return result
 		}
-		result = alias + "-" + strconv.Itoa(suffix)
 	}
 }
 
 func representable(name string) bool {
-	return !strings.ContainsAny(name, "*?") && !strings.HasPrefix(name, "!")
+	return !strings.ContainsAny(name, "*?") && !strings.HasPrefix(name, "!") && !strings.ContainsFunc(name, unicode.IsSpace)
 }
 
 func first(options map[string][]string, key string) string {
@@ -60,7 +72,19 @@ func first(options map[string][]string, key string) string {
 	return ""
 }
 
+func (target Target) activeRoute() string {
+	for _, key := range [...]string{"proxyjump", "proxycommand"} {
+		if value := first(target.Options, key); value != "" && !strings.EqualFold(value, "none") {
+			return key
+		}
+	}
+	return ""
+}
+
 func targetOptions(host, user, port string) (map[string][]string, error) {
+	if strings.ContainsFunc(host, unicode.IsControl) {
+		return nil, errors.New("invalid hostname")
+	}
 	options := map[string][]string{"hostname": {host}}
 	if port != "" && port != "0" {
 		if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {

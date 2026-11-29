@@ -8,24 +8,28 @@ import (
 	"io"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 type windSession struct {
-	Protocol string          `json:"session.protocol"`
-	Target   string          `json:"session.target"`
-	Label    string          `json:"session.label"`
-	Port     json.RawMessage `json:"session.port"`
-	UUID     string          `json:"session.uuid,omitempty"`
+	Protocol     string          `json:"session.protocol"`
+	Target       string          `json:"session.target"`
+	Label        string          `json:"session.label"`
+	Port         json.RawMessage `json:"session.port"`
+	UUID         string          `json:"session.uuid,omitempty"`
+	IdentityFile string          `json:"ssh.identityFilePath,omitempty"`
 }
 
-func ParseWindTerm(input io.Reader) (Targets, error) {
+type windTermFormat struct{}
+
+func (windTermFormat) Parse(input io.Reader) (Targets, error) {
 	text, err := readSiteText(input)
 	if err != nil {
 		return nil, err
 	}
 	decoder := json.NewDecoder(strings.NewReader(text))
 	var targets Targets
-	taken := make(map[string]struct{})
+	taken := make(map[string]int)
 	for {
 		var raw json.RawMessage
 		if err := decoder.Decode(&raw); err != nil {
@@ -70,16 +74,24 @@ func ParseWindTerm(input io.Reader) (Targets, error) {
 			if err != nil {
 				return nil, fmt.Errorf("WindTerm session %q: %w", session.Label, err)
 			}
+			if session.IdentityFile != "" {
+				if !validWindIdentityFile(session.IdentityFile) {
+					return nil, fmt.Errorf("WindTerm session %q: unsupported ssh.identityFilePath; expected a literal absolute path", session.Label)
+				}
+				options["identityfile"] = []string{session.IdentityFile}
+			}
 			name := uniqueName(taken, session.Label, host)
-			taken[name] = struct{}{}
 			targets = append(targets, Target{Name: name, Options: options})
 		}
 	}
 }
 
-func MarshalWindTerm(targets Targets) ([]byte, error) {
+func (windTermFormat) Marshal(targets Targets) ([]byte, error) {
 	sessions := make([]windSession, 0, len(targets))
 	for _, target := range targets {
+		if key := target.activeRoute(); key != "" {
+			return nil, fmt.Errorf("WindTerm session %q: cannot export %s", target.Name, key)
+		}
 		if !representable(target.Name) {
 			continue
 		}
@@ -87,11 +99,18 @@ func MarshalWindTerm(targets Targets) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		if strings.Contains(host, ":") {
+		if strings.Contains(host, ":") && !(strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]")) {
 			host = "[" + host + "]"
 		}
 		if user != "" {
 			host = user + "@" + host
+		}
+		var identity string
+		if paths := target.Options["identityfile"]; len(paths) != 0 {
+			if len(paths) != 1 || !validWindIdentityFile(paths[0]) {
+				return nil, fmt.Errorf("WindTerm session %q: expected one literal absolute IdentityFile path", target.Name)
+			}
+			identity = paths[0]
 		}
 		var id [16]byte
 		rand.Read(id[:])
@@ -99,8 +118,22 @@ func MarshalWindTerm(targets Targets) ([]byte, error) {
 		id[8] = id[8]&0x3f | 0x80
 		sessions = append(sessions, windSession{
 			Protocol: "SSH", Target: host, Label: target.Name, Port: strconv.AppendUint(nil, port, 10),
-			UUID: fmt.Sprintf("%x-%x-%x-%x-%x", id[:4], id[4:6], id[6:8], id[8:10], id[10:]),
+			UUID: fmt.Sprintf("%x-%x-%x-%x-%x", id[:4], id[4:6], id[6:8], id[8:10], id[10:]), IdentityFile: identity,
 		})
 	}
 	return json.MarshalIndent(sessions, "", "  ")
+}
+
+func validWindIdentityFile(value string) bool {
+	if value == "" {
+		return true
+	}
+	if strings.ContainsFunc(value, unicode.IsControl) || strings.ContainsAny(value, "%\"'") || strings.Contains(value, "${") || strings.Contains(value, "-----BEGIN ") {
+		return false
+	}
+	if strings.HasPrefix(value, "/") {
+		return !strings.HasPrefix(value, "//")
+	}
+	return len(value) >= 3 && (value[0] >= 'A' && value[0] <= 'Z' || value[0] >= 'a' && value[0] <= 'z') &&
+		value[1] == ':' && (value[2] == '\\' || value[2] == '/')
 }

@@ -38,14 +38,6 @@ func (s Size) Clamp() Size {
 	return Size{Width: min(maxDimension, max(1, s.Width)), Height: min(maxDimension, max(1, s.Height))}
 }
 
-func Hint(out io.Writer, text string) bool {
-	if out == nil || !utf8.ValidString(text) || strings.ContainsFunc(text, unicode.IsControl) {
-		return false
-	}
-	_, err := fmt.Fprintf(out, "\x1b7\x1b[?7l\x1b[2m%s\x1b[22m\x1b[?7h\x1b8", text)
-	return err == nil
-}
-
 type Notice struct {
 	Output io.Writer
 
@@ -173,6 +165,14 @@ func (i *Input) Send(data []byte) error {
 	defer i.Unlock()
 	_, err := i.Writer.Write(data)
 	return err
+}
+
+func Hint(out io.Writer, text string) bool {
+	if out == nil || !utf8.ValidString(text) || strings.ContainsFunc(text, unicode.IsControl) {
+		return false
+	}
+	_, err := fmt.Fprintf(out, "\x1b7\x1b[?7l\x1b[2m%s\x1b[22m\x1b[?7h\x1b8", text)
+	return err == nil
 }
 
 func CurrentSize() Size {

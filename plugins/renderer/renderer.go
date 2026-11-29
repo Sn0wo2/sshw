@@ -35,16 +35,12 @@ type Renderer struct {
 	AllowSGR  bool
 	Wrap      bool
 
-	mu      sync.Mutex
-	widgets []*widget
-	rows    int
-	height  int
-}
-
-type widget struct {
-	renderer *Renderer
-	id       string
-	text     string
+	mu                         sync.Mutex
+	widgets                    []*widget
+	rows                       int
+	height                     int
+	dirty                      bool
+	partialRows, partialHeight int
 }
 
 var _ plugin.Renderer = (*Renderer)(nil)
@@ -113,6 +109,137 @@ func (r *Renderer) Mount(slot plugin.Slot, id string) (plugin.Widget, error) {
 	return w, nil
 }
 
+func (r *Renderer) DrawFooter(width, height int) error {
+	if width < 2 || height < 2 {
+		return errors.New("renderer: terminal is too small")
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.Mode != Inline && r.Mode != DECSTBM {
+		return fmt.Errorf("renderer: unknown mode %q", r.Mode)
+	}
+	var footer strings.Builder
+	separator := defaultSeparator
+	if r.Separator != nil {
+		separator = *r.Separator
+	}
+	if !utf8.ValidString(separator) || strings.ContainsFunc(separator, unicode.IsControl) {
+		return errors.New("renderer: invalid footer separator")
+	}
+	for _, w := range r.widgets {
+		if strings.TrimSpace(ansi.Strip(w.text)) == "" {
+			continue
+		}
+		if footer.Len() != 0 {
+			footer.WriteString(separator)
+		}
+		footer.WriteString(w.text)
+	}
+	text := footer.String()
+	if text == "" {
+		return r.reset(height)
+	}
+	resetColor := ""
+	if strings.ContainsRune(text, '\x1b') {
+		resetColor = "\x1b[39m"
+	}
+	if r.Mode == Inline {
+		r.dirty = true
+		_, err := fmt.Fprintf(r.Output, "\r\x1b[2K%s%s\r", ansi.Truncate(text, width-1, ""), resetColor)
+		if err == nil {
+			r.rows = 1
+		}
+		return err
+	}
+	lines := []string{text}
+	if r.Wrap && height > 2 {
+		lines = strings.SplitN(ansi.Wrap(text, width-1, "│"), "\n", height-1)
+		lines = lines[:min(len(lines), height-2)]
+	}
+	var frame strings.Builder
+	top := height - len(lines)
+	fmt.Fprintf(&frame, "\x1b7\x1b[1;%dr", top)
+	var oldRows int
+	if height == r.height {
+		oldRows = r.rows
+	}
+	if height == r.partialHeight {
+		oldRows = max(oldRows, r.partialRows)
+	}
+	for row := height - oldRows + 1; row <= top; row++ {
+		fmt.Fprintf(&frame, "\x1b[%d;1H\x1b[2K", row)
+	}
+	for i, line := range lines {
+		fmt.Fprintf(&frame, "\x1b[%d;1H\x1b[2K%s", top+i+1, ansi.Truncate(line, width-1, ""))
+	}
+	frame.WriteString(resetColor)
+	frame.WriteString("\x1b8")
+	r.dirty = true
+	if _, err := io.WriteString(r.Output, frame.String()); err != nil {
+		r.partialRows, r.partialHeight = max(oldRows, len(lines)), height
+		return err
+	}
+	r.partialRows, r.partialHeight = 0, 0
+	r.rows, r.height = len(lines), height
+	return nil
+}
+
+func (r *Renderer) Rows() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.rows
+}
+
+func (r *Renderer) Reset(height int) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.reset(height)
+}
+
+func (r *Renderer) reset(height int) error {
+	if !r.dirty && (r.Mode == Inline || r.Mode == DECSTBM) {
+		return nil
+	}
+	switch r.Mode {
+	case Inline:
+		_, err := io.WriteString(r.Output, "\r\x1b[2K")
+		if err == nil {
+			r.rows = 0
+			r.dirty = false
+		}
+		return err
+	case DECSTBM:
+		var frame strings.Builder
+		frame.WriteString("\x1b7\x1b[r")
+		var rows int
+		if height == r.height {
+			rows = r.rows
+		}
+		if height == r.partialHeight {
+			rows = max(rows, r.partialRows)
+		}
+		for row := max(1, height-rows+1); row <= height; row++ {
+			fmt.Fprintf(&frame, "\x1b[%d;1H\x1b[2K", row)
+		}
+		frame.WriteString("\x1b8")
+		_, err := io.WriteString(r.Output, frame.String())
+		if err == nil {
+			r.rows, r.height = 0, 0
+			r.partialRows, r.partialHeight = 0, 0
+			r.dirty = false
+		}
+		return err
+	default:
+		return fmt.Errorf("renderer: unknown mode %q", r.Mode)
+	}
+}
+
+type widget struct {
+	renderer *Renderer
+	id       string
+	text     string
+}
+
 func (w *widget) Update(text string) error {
 	if !utf8.ValidString(text) {
 		return errors.New("renderer: widget text must be valid UTF-8")
@@ -142,92 +269,4 @@ func (w *widget) Close() error {
 		r.widgets = slices.Delete(r.widgets, i, i+1)
 	}
 	return nil
-}
-
-func (r *Renderer) DrawFooter(width, height int) error {
-	if width < 2 || height < 2 {
-		return errors.New("renderer: terminal is too small")
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	var footer strings.Builder
-	separator := defaultSeparator
-	if r.Separator != nil {
-		separator = *r.Separator
-	}
-	if !utf8.ValidString(separator) || strings.ContainsFunc(separator, unicode.IsControl) {
-		return errors.New("renderer: invalid footer separator")
-	}
-	for _, w := range r.widgets {
-		if w.text == "" {
-			continue
-		}
-		if footer.Len() != 0 {
-			footer.WriteString(separator)
-		}
-		footer.WriteString(w.text)
-	}
-	text := footer.String()
-	resetColor := ""
-	if strings.ContainsRune(text, '\x1b') {
-		resetColor = "\x1b[39m"
-	}
-	if r.Mode == Inline {
-		_, err := fmt.Fprintf(r.Output, "\r\x1b[2K%s%s\r", ansi.Truncate(text, width-1, ""), resetColor)
-		return err
-	}
-	if r.Mode != DECSTBM {
-		return fmt.Errorf("renderer: unknown mode %q", r.Mode)
-	}
-	lines := []string{text}
-	if r.Wrap && height > 2 {
-		lines = strings.SplitN(ansi.Wrap(text, width-1, "│"), "\n", height-1)
-		lines = lines[:min(len(lines), height-2)]
-	}
-	var frame strings.Builder
-	top := height - len(lines)
-	fmt.Fprintf(&frame, "\x1b7\x1b[1;%dr", top)
-	if height == r.height {
-		for row := height - r.rows + 1; row <= top; row++ {
-			fmt.Fprintf(&frame, "\x1b[%d;1H\x1b[2K", row)
-		}
-	}
-	for i, line := range lines {
-		fmt.Fprintf(&frame, "\x1b[%d;1H\x1b[2K%s", top+i+1, ansi.Truncate(line, width-1, ""))
-	}
-	frame.WriteString(resetColor)
-	frame.WriteString("\x1b8")
-	if _, err := io.WriteString(r.Output, frame.String()); err != nil {
-		return err
-	}
-	r.rows, r.height = len(lines), height
-	return nil
-}
-
-func (r *Renderer) Rows() int {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.rows
-}
-
-func (r *Renderer) Reset(height int) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	switch r.Mode {
-	case Inline:
-		_, err := io.WriteString(r.Output, "\r\x1b[2K")
-		return err
-	case DECSTBM:
-		var frame strings.Builder
-		frame.WriteString("\x1b7\x1b[r")
-		for row := max(1, height-max(1, r.rows)+1); row <= height; row++ {
-			fmt.Fprintf(&frame, "\x1b[%d;1H\x1b[2K", row)
-		}
-		frame.WriteString("\x1b8")
-		_, err := io.WriteString(r.Output, frame.String())
-		r.rows, r.height = 0, 0
-		return err
-	default:
-		return fmt.Errorf("renderer: unknown mode %q", r.Mode)
-	}
 }

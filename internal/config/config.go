@@ -18,6 +18,7 @@ import (
 )
 
 type Config struct {
+	SSHBinPath        string
 	Hosts             []Host
 	CredentialCommand []string
 	PromptPatterns    map[string]string
@@ -89,6 +90,7 @@ func (c pluginConfig) Decode(dst any) error {
 
 type Host struct {
 	Host          string
+	SSHBinPath    string
 	HostRegex     string
 	HostnameRegex string
 	Prompts       []Prompt
@@ -121,19 +123,12 @@ type Prompt struct {
 	Triggers []string
 }
 
-func Directory() (string, error) {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(home, ".ssh", "sshw"), nil
-}
-
 func Load(pluginDefaults map[string]map[string]any) (Config, error) {
-	dir, err := Directory()
+	home, err := os.UserHomeDir()
 	if err != nil {
 		return Config{}, err
 	}
+	dir := filepath.Join(home, ".ssh", "sshw")
 	loader := ordo.Loader[Config]{
 		Default: &Config{
 			Plugins: pluginDefaults,

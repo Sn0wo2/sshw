@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -37,7 +38,12 @@ type rdmConnection struct {
 	Name string   `xml:"Name" json:"Name"`
 	Kind rdmValue `xml:"ConnectionType" json:"ConnectionType"`
 	rdmAddress
-	Terminal *rdmAddress `xml:"Terminal,omitempty" json:"Terminal,omitempty"`
+	Terminal *rdmTerminal `xml:"Terminal,omitempty" json:"Terminal,omitempty"`
+}
+
+type rdmTerminal struct {
+	rdmAddress
+	SSHGateways *rdmValue `xml:"SSHGateways,omitempty" json:"SSHGateways,omitempty"`
 }
 
 type rdmDocument struct {
@@ -99,24 +105,32 @@ func (f rdmFormat) Parse(input io.Reader) (Targets, error) {
 		}
 	}
 	var targets Targets
-	taken := make(map[string]struct{})
+	taken := make(map[string]int)
 	for _, entry := range entries {
 		if !strings.EqualFold(string(entry.Kind), "SSHShell") && entry.Kind != "77" {
 			continue
 		}
 		var host, user, port, endpoint string
-		for _, address := range []*rdmAddress{entry.Terminal, &entry.rdmAddress} {
-			if address == nil {
-				continue
+		if terminal := entry.Terminal; terminal != nil {
+			if terminal.SSHGateways != nil {
+				return nil, fmt.Errorf("RDM SSH session %q uses unsupported Terminal.SSHGateways", entry.Name)
 			}
-			host = firstNonempty(host, address.Host, address.HostName)
-			user = firstNonempty(user, address.UserName, address.Username)
-			port = firstNonempty(port, string(address.HostPort), string(address.Port))
-			endpoint = firstNonempty(endpoint, address.URL)
+			host = firstNonempty(terminal.Host, terminal.HostName)
+			user = firstNonempty(terminal.UserName, terminal.Username)
+			port = firstNonempty(string(terminal.HostPort), string(terminal.Port))
+			endpoint = firstNonempty(terminal.URL)
 		}
+		host = firstNonempty(host, entry.Host, entry.HostName)
+		user = firstNonempty(user, entry.UserName, entry.Username)
+		port = firstNonempty(port, string(entry.HostPort), string(entry.Port))
+		endpoint = firstNonempty(endpoint, entry.URL)
 		if host == "" && endpoint != "" {
-			if net.ParseIP(endpoint) != nil {
-				host = endpoint
+			literal := endpoint
+			if inner, ok := strings.CutPrefix(literal, "["); ok && strings.HasSuffix(inner, "]") {
+				literal = inner[:len(inner)-1]
+			}
+			if _, err := netip.ParseAddr(literal); err == nil {
+				host = literal
 			} else {
 				if !strings.Contains(endpoint, "://") {
 					endpoint = "ssh://" + endpoint
@@ -141,24 +155,17 @@ func (f rdmFormat) Parse(input io.Reader) (Targets, error) {
 			return nil, fmt.Errorf("RDM SSH session %q: %w", entry.Name, err)
 		}
 		name := uniqueName(taken, entry.Name, host)
-		taken[name] = struct{}{}
 		targets = append(targets, Target{Name: name, Options: options})
 	}
 	return targets, nil
 }
 
-func firstNonempty(values ...string) string {
-	for _, value := range values {
-		if value = strings.TrimSpace(value); value != "" {
-			return value
-		}
-	}
-	return ""
-}
-
 func (f rdmFormat) Marshal(targets Targets) ([]byte, error) {
 	document := rdmDocument{Connections: make([]rdmConnection, 0, len(targets))}
 	for _, target := range targets {
+		if key := target.activeRoute(); key != "" {
+			return nil, fmt.Errorf("RDM session %q: cannot export %s", target.Name, key)
+		}
 		if !representable(target.Name) {
 			continue
 		}
@@ -168,11 +175,20 @@ func (f rdmFormat) Marshal(targets Targets) ([]byte, error) {
 		}
 		document.Connections = append(document.Connections, rdmConnection{
 			Name: target.Name, Kind: "SSHShell",
-			Terminal: &rdmAddress{Host: host, UserName: user, HostPort: rdmValue(strconv.FormatUint(port, 10))},
+			Terminal: &rdmTerminal{rdmAddress: rdmAddress{Host: host, UserName: user, HostPort: rdmValue(strconv.FormatUint(port, 10))}},
 		})
 	}
 	if f.xml {
 		return xml.MarshalIndent(document, "", "  ")
 	}
 	return json.MarshalIndent(document, "", "  ")
+}
+
+func firstNonempty(values ...string) string {
+	for _, value := range values {
+		if value = strings.TrimSpace(value); value != "" {
+			return value
+		}
+	}
+	return ""
 }

@@ -6,16 +6,18 @@ import (
 	"strconv"
 )
 
-type clientJSON struct {
-	source   string
-	wrappers []string
+type electermFormat struct{}
+type finalShellFormat struct{}
+
+func (electermFormat) Parse(input io.Reader) (Targets, error) {
+	return parseJSONTargets(input, []string{"bookmarks"}, "electerm")
 }
 
-func (f clientJSON) Parse(input io.Reader) (Targets, error) {
-	return parseJSONTargets(input, f.wrappers, f.source)
+func (finalShellFormat) Parse(input io.Reader) (Targets, error) {
+	return parseJSONTargets(input, []string{"connections", "conn"}, "finalshell")
 }
 
-func marshalElecterm(targets Targets) ([]byte, error) {
+func (electermFormat) Marshal(targets Targets) ([]byte, error) {
 	type bookmark struct {
 		ID         string `json:"id"`
 		Type       string `json:"type"`
@@ -46,7 +48,7 @@ func marshalElecterm(targets Targets) ([]byte, error) {
 	}{bookmarks, []struct{}{}}, "", "  ")
 }
 
-func marshalFinalShell(targets Targets) ([]byte, error) {
+func (finalShellFormat) Marshal(targets Targets) ([]byte, error) {
 	type connection struct {
 		Name     string `json:"name"`
 		Host     string `json:"host"`

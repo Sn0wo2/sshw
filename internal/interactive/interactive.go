@@ -30,13 +30,14 @@ type Collector interface {
 	Run(context.Context, plugin.Renderer, func(context.Context, string) ([]byte, error)) error
 }
 
-func Run(args ssh.Arguments, quiet bool, auth plugin.Authentication, cfg config.Config, view, metrics, sessions plugin.Loaded) (int, error) {
-	if code, err, handled := sessionRun(args, quiet, auth, sessions); handled {
-		return code, err
-	}
+type sharedCollector interface {
+	RunShared(context.Context, plugin.Renderer, string, func(context.Context, string) ([]byte, error)) error
+}
+
+func Run(args ssh.Arguments, executable string, quiet bool, auth plugin.Authentication, cfg config.Config, view, footer plugin.Loaded) (int, error) {
 	if !view.Enabled || len(args) != 1 || args[0] == "" || args[0][0] == '-' ||
 		!term.IsTerminal(int(os.Stdin.Fd())) || !term.IsTerminal(int(os.Stdout.Fd())) {
-		return args.Run(quiet, auth, cfg)
+		return args.Run(executable, quiet, auth, cfg)
 	}
 	render, ok := view.Instance.(Display)
 	if !ok {
@@ -46,15 +47,15 @@ func Run(args ssh.Arguments, quiet bool, auth plugin.Authentication, cfg config.
 	if err != nil {
 		return 1, err
 	}
-	collector, _ := metrics.Instance.(Collector)
+	collector, _ := footer.Instance.(Collector)
 	if collector != nil {
-		if err := collector.Configure(metrics.Config); err != nil {
+		if err := collector.Configure(footer.Config); err != nil {
 			return 1, err
 		}
 	}
 	size := terminal.CurrentSize()
 	if size.Height < 3 || size.Width < 2 {
-		return args.Run(quiet, auth, cfg)
+		return args.Run(executable, quiet, auth, cfg)
 	}
 	restore, err := terminal.RawInput()
 	if err != nil {
@@ -67,7 +68,7 @@ func Run(args ssh.Arguments, quiet bool, auth plugin.Authentication, cfg config.
 		return 1, err
 	}
 	remoteSize := terminal.Size{Width: size.Width, Height: size.Height - render.Rows()}
-	session, err := args.Start(remoteSize, render, nil, quiet, auth, cfg)
+	session, err := args.Start(executable, remoteSize, render, quiet, auth, cfg)
 	if err != nil {
 		return 1, err
 	}
@@ -76,6 +77,20 @@ func Run(args ssh.Arguments, quiet bool, auth plugin.Authentication, cfg config.
 	var collection sync.WaitGroup
 	if collector != nil {
 		collection.Go(func() {
+			if bar, ok := collector.(sharedCollector); ok {
+				probe, stop := context.WithTimeout(ctx, 3*time.Second)
+				key, exec, err := session.SharedExec(probe)
+				stop()
+				if err != nil {
+					return
+				}
+				if key != "" {
+					if err := bar.RunShared(ctx, render, key, exec); err != nil && ctx.Err() == nil {
+						_ = collector.Run(ctx, render, exec)
+					}
+					return
+				}
+			}
 			_ = collector.Run(ctx, render, session.Exec)
 		})
 	}

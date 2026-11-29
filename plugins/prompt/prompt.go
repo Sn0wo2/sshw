@@ -4,7 +4,7 @@ import (
 	"slices"
 	"sync"
 
-	"github.com/Sn0wo2/sshw/internal/logging"
+	"github.com/Sn0wo2/caelum"
 	"github.com/Sn0wo2/sshw/pkg/plugin"
 	"github.com/Sn0wo2/sshw/pkg/utils"
 )
@@ -106,7 +106,7 @@ func (s *session) submit(name string, send func([]byte) error) bool {
 		}
 	}
 	if !s.quiet {
-		logging.Logger.Warn("Could not submit prompt credential")
+		caelum.Warn("Could not submit prompt credential")
 	}
 	return false
 }

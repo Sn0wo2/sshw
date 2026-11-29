@@ -1,21 +1,21 @@
 package main
 
 import (
+	"errors"
 	"os"
+	"os/exec"
+	"strings"
 	"sync"
 
 	"github.com/Sn0wo2/sshw/internal/askpass"
 	"github.com/Sn0wo2/sshw/internal/config"
 	"github.com/Sn0wo2/sshw/internal/interactive"
-	"github.com/Sn0wo2/sshw/internal/logging"
-	"github.com/Sn0wo2/sshw/internal/session"
-	"github.com/Sn0wo2/sshw/internal/session/local"
 	"github.com/Sn0wo2/sshw/internal/ssh"
 	"github.com/Sn0wo2/sshw/pkg/plugin"
+	"github.com/Sn0wo2/sshw/plugins/bar"
 	"github.com/Sn0wo2/sshw/plugins/login"
 	"github.com/Sn0wo2/sshw/plugins/prompt"
 	"github.com/Sn0wo2/sshw/plugins/renderer"
-	"github.com/Sn0wo2/sshw/plugins/stats"
 
 	"github.com/Sn0wo2/caelum"
 )
@@ -26,13 +26,26 @@ type application struct {
 }
 
 func main() {
-	os.Exit(run(os.Args[1:]))
+	formatter := caelum.DefaultFormatter()
+	formatter.ShowPath = false
+	cfg := caelum.DefaultConfig()
+	cfg.Writer = os.Stderr
+	cfg.DisableCaller = true
+	cfg.Stacktrace = []caelum.Level{}
+	cfg.Writers[0].Compact = &formatter
+	cfg.Writers[0].Stacktrace = []caelum.Level{}
+	if _, err := caelum.Init(cfg); err != nil {
+		panic(err)
+	}
+	code := run(os.Args[1:])
+	_ = caelum.Close()
+	os.Exit(code)
 }
 
 func run(args []string) int {
 	if handled, err := askpass.Handle(args); handled {
 		if err != nil {
-			logging.Logger.Error("sshw", caelum.Field{Key: "error", Value: err})
+			caelum.Error("sshw", caelum.Err(err))
 			return 1
 		}
 		return 0
@@ -41,14 +54,13 @@ func run(args []string) int {
 		login.Definition(),
 		prompt.Definition(),
 		renderer.Definition(),
-		stats.Definition(),
-		{Metadata: plugin.Metadata{ID: "session", Description: "Manage persistent OpenSSH sessions", DefaultOn: true}, Defaults: map[string]any{"DetachKey": "Ctrl+Alt+D"}},
+		bar.Definition(),
 		{Metadata: plugin.Metadata{ID: "credential", Description: "Manage saved credentials", DefaultOn: true}},
 		{Metadata: plugin.Metadata{ID: "config", Description: "Explain effective OpenSSH configuration", DefaultOn: true}},
 	}
-	loadConfig := func() (config.Config, error) { return config.Load(loader.Defaults()) }
+	readConfig := sync.OnceValues(func() (config.Config, error) { return config.Load(loader.Defaults()) })
 	load := sync.OnceValues(func() (application, error) {
-		cfg, err := loadConfig()
+		cfg, err := readConfig()
 		if err != nil {
 			return application{}, err
 		}
@@ -62,23 +74,34 @@ func run(args []string) int {
 		}
 		return application{plugins: plugins, config: cfg}, nil
 	})
-	if len(args) == 1 && args[0] == local.DaemonFlag {
-		app, err := load()
-		if err == nil {
-			err = app.plugins.Require("session")
-		}
-		if err == nil {
-			err = session.Serve(app.plugins.Auth(), loadConfig)
-		}
-		if err != nil {
-			logging.Logger.Error("sshw", caelum.Field{Key: "error", Value: err})
-			return 1
-		}
-		return 0
-	}
 	quiet := false
-	for len(args) > 0 && (args[0] == "-q" || args[0] == "--quiet") {
-		quiet = true
+	executable := "ssh"
+	customSSH := false
+options:
+	for len(args) > 0 {
+		switch {
+		case args[0] == "-q" || args[0] == "--quiet":
+			quiet = true
+		case args[0] == "--ssh-path" || strings.HasPrefix(args[0], "--ssh-path="):
+			_, path, inline := strings.Cut(args[0], "=")
+			if !inline && len(args) > 1 {
+				args = args[1:]
+				path = args[0]
+			}
+			var err error
+			if path == "" {
+				err = errors.New("--ssh-path requires an OpenSSH executable")
+			} else {
+				executable, err = exec.LookPath(path)
+			}
+			if err != nil {
+				caelum.Error("sshw", caelum.Err(err))
+				return 1
+			}
+			customSSH = true
+		default:
+			break options
+		}
 		args = args[1:]
 	}
 	dispatch := ""
@@ -86,36 +109,56 @@ func run(args []string) int {
 		dispatch = args[0]
 	}
 	switch dispatch {
-	case "--help", "credential", "session", "config", "plugin":
+	case "--help", "credential", "config", "plugin":
 	default:
 		sshArgs := ssh.Arguments(args)
 		var code int
 		var err error
-		if sshArgs.NativeOnly() {
-			code, err = sshArgs.Native()
+		if !customSSH {
+			var cfg config.Config
+			cfg, err = readConfig()
+			if err == nil {
+				path := cfg.SSHBinPath
+				host := sshArgs.ExecutableDestination()
+				for _, entry := range cfg.Hosts {
+					if host != "" && entry.SSHBinPath != "" && strings.EqualFold(entry.Host, host) {
+						path = entry.SSHBinPath
+						break
+					}
+				}
+				if path != "" {
+					executable, err = exec.LookPath(path)
+				}
+			}
+		}
+		if err != nil {
+			code = 1
+		} else if sshArgs.NativeOnly() {
+			code, err = sshArgs.Native(executable)
 		} else {
 			var app application
 			app, err = load()
 			if err == nil {
-				code, err = interactive.Run(sshArgs, quiet, app.plugins.Auth(), app.config, app.plugins["renderer"], app.plugins["stats"], app.plugins["session"])
+				code, err = interactive.Run(sshArgs, executable, quiet, app.plugins.Auth(), app.config, app.plugins["renderer"], app.plugins["bar"])
 			}
 		}
 		if err != nil {
-			logging.Logger.Error("sshw", caelum.Field{Key: "error", Value: err})
+			caelum.Error("sshw", caelum.Err(err))
 			if code == 0 {
 				code = 1
 			}
 		}
 		return code
 	}
-	code := 0
-	root := newRoot(load, quiet, &code)
+	if customSSH && dispatch != "--help" {
+		caelum.Error("sshw", caelum.String("error", "--ssh-path applies only to SSH invocations"))
+		return 1
+	}
+	root := newRoot(load, quiet)
 	root.SetArgs(args)
 	if err := root.Execute(); err != nil {
-		logging.Logger.Error("sshw", caelum.Field{Key: "error", Value: err})
-		if code == 0 {
-			code = 1
-		}
+		caelum.Error("sshw", caelum.Err(err))
+		return 1
 	}
-	return code
+	return 0
 }

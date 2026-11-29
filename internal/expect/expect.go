@@ -49,6 +49,71 @@ func Load(host string, quiet bool, auth plugin.Authentication, cfg config.Config
 	return e, nil
 }
 
+type Expect struct {
+	kinds     []string
+	local     []plugin.CredentialRule
+	login     plugin.Login
+	observe   func([]byte, func([]byte) error)
+	prompt    plugin.PromptSession
+	fresh     bool
+	autoLogin bool
+	quiet     bool
+	store     credential.Store
+	host      string
+}
+
+func (e *Expect) HasRemoteRules() bool {
+	return e.prompt != nil || e.observe != nil
+}
+
+func (e *Expect) RequiresFreshConnection() bool {
+	return e.fresh
+}
+
+func (e *Expect) ConfigureAskpass(cmd *exec.Cmd) (func(), error) {
+	if e.RequiresFreshConnection() {
+		cmd.Args = slices.Concat(cmd.Args[:1], []string{"-o", "StrictHostKeyChecking=yes", "-o", "ControlPath=none"}, cmd.Args[1:])
+	}
+	if !e.autoLogin {
+		return func() {}, nil
+	}
+	return e.login.Configure(cmd, e.quiet, e.local, e.store.Get)
+}
+
+type Explanation struct {
+	Hostname         string   `json:"hostname"`
+	Rules            []string `json:"rules"`
+	CredentialSource string   `json:"credential_source,omitempty"`
+	HostKeyPolicy    string   `json:"host_key_policy,omitempty"`
+}
+
+func (e *Expect) Explain() Explanation {
+	result := Explanation{Hostname: e.host, Rules: append([]string{}, e.kinds...)}
+	if e.RequiresFreshConnection() {
+		result.HostKeyPolicy = "strict"
+		result.CredentialSource = "keyring"
+		if len(e.store) > 0 {
+			result.CredentialSource = "external command"
+		}
+	}
+	return result
+}
+
+func (e *Expect) Feed(p []byte, send func([]byte) error, hint func(string) bool) {
+	if e.prompt != nil {
+		e.prompt.Feed(p, send, hint)
+	} else if e.observe != nil {
+		e.observe(p, send)
+	}
+}
+
+func (e *Expect) Input(p []byte, send func([]byte) error) error {
+	if e.prompt != nil {
+		return e.prompt.Input(p, send)
+	}
+	return send(p)
+}
+
 func (e *Expect) matches(entry config.Host, host string) (bool, error) {
 	if entry.Host != "" {
 		match, err := path.Match(strings.ToLower(entry.Host), strings.ToLower(host))
@@ -157,69 +222,4 @@ func compile(rule config.Login, defaultLimit int) (plugin.CredentialRule, error)
 		compiled.Expires = time.Now().Add(timeout)
 	}
 	return compiled, nil
-}
-
-type Expect struct {
-	kinds     []string
-	local     []plugin.CredentialRule
-	login     plugin.Login
-	observe   func([]byte, func([]byte) error)
-	prompt    plugin.PromptSession
-	fresh     bool
-	autoLogin bool
-	quiet     bool
-	store     credential.Store
-	host      string
-}
-
-func (e *Expect) HasRemoteRules() bool {
-	return e.prompt != nil || e.observe != nil
-}
-
-func (e *Expect) RequiresFreshConnection() bool {
-	return e.fresh
-}
-
-func (e *Expect) ConfigureAskpass(cmd *exec.Cmd) (func(), error) {
-	if e.RequiresFreshConnection() {
-		cmd.Args = slices.Concat(cmd.Args[:1], []string{"-o", "StrictHostKeyChecking=yes", "-o", "ControlPath=none"}, cmd.Args[1:])
-	}
-	if !e.autoLogin {
-		return func() {}, nil
-	}
-	return e.login.Configure(cmd, e.quiet, e.local, e.store.Get)
-}
-
-type Explanation struct {
-	Hostname         string   `json:"hostname"`
-	Rules            []string `json:"rules"`
-	CredentialSource string   `json:"credential_source,omitempty"`
-	HostKeyPolicy    string   `json:"host_key_policy,omitempty"`
-}
-
-func (e *Expect) Explain() Explanation {
-	result := Explanation{Hostname: e.host, Rules: append([]string{}, e.kinds...)}
-	if e.RequiresFreshConnection() {
-		result.HostKeyPolicy = "strict"
-		result.CredentialSource = "keyring"
-		if len(e.store) > 0 {
-			result.CredentialSource = "external command"
-		}
-	}
-	return result
-}
-
-func (e *Expect) Feed(p []byte, send func([]byte) error, hint func(string) bool) {
-	if e.prompt != nil {
-		e.prompt.Feed(p, send, hint)
-	} else if e.observe != nil {
-		e.observe(p, send)
-	}
-}
-
-func (e *Expect) Input(p []byte, send func([]byte) error) error {
-	if e.prompt != nil {
-		return e.prompt.Input(p, send)
-	}
-	return send(p)
 }
