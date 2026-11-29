@@ -59,7 +59,7 @@ winget:
     repository:
       owner: Sn0wo2
       name: winget-pkgs
-      token: '{{ index .Env "WINGET_TOKEN" }}'
+      token: '{{ .Env.WINGET_TOKEN }}'
       pull_request:
         enabled: true
         base:
@@ -135,8 +135,6 @@ changelog:
 release:
   prerelease: auto
   replace_existing_artifacts: true
-  extra_files:
-    - glob: dist/*.nupkg
   header: |
     {{ if .Prerelease }}
     > ⚠️ **WARNING: This is a pre-release version and is not recommended for production use.**

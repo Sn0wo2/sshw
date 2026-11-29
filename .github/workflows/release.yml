@@ -155,9 +155,9 @@ jobs:
           mkdir -p "$RUNNER_TEMP/chocolatey"
           cat > "$RUNNER_TEMP/chocolatey/choco" <<'EOF'
           #!/usr/bin/env bash
-          exec docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
-            -v "$PWD:$PWD" -w "$PWD" \
-            chocolatey/choco:v2.7.5-linux@sha256:310b93c61d401815242864de60e258d81ef3dc73c714f3a94ba498d729a76d8d "$@"
+          mkdir -p dist
+          exec docker run --rm -v "$PWD/dist:$PWD/dist" -w "$PWD" \
+            chocolatey/choco:v2.7.5-linux@sha256:310b93c61d401815242864de60e258d81ef3dc73c714f3a94ba498d729a76d8d choco "$@"
           EOF
           chmod +x "$RUNNER_TEMP/chocolatey/choco"
           "$RUNNER_TEMP/chocolatey/choco" --version
