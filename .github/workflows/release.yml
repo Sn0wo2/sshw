@@ -12,6 +12,9 @@ on:
       snapshot:
         description: Build a snapshot without tagging or publishing
         type: boolean
+      chocolatey_only:
+        description: Push the existing release's Chocolatey package
+        type: boolean
 
 permissions: {}
 
@@ -21,6 +24,7 @@ concurrency:
 
 jobs:
   prepare:
+    if: ${{ !inputs.chocolatey_only }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -223,3 +227,25 @@ jobs:
           GORELEASER_CURRENT_TAG: v${{ needs.prepare.outputs.version }}
           WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
           CHOCOLATEY_API_KEY: ${{ secrets.CHOCOLATEY_API_KEY }}
+
+  chocolatey:
+    if: ${{ inputs.chocolatey_only && !inputs.snapshot }}
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Push the existing package
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHOCOLATEY_API_KEY: ${{ secrets.CHOCOLATEY_API_KEY }}
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          if [[ -z $CHOCOLATEY_API_KEY || ! ${RELEASE_VERSION#v} =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "A stable version and the CHOCOLATEY_API_KEY secret are required." >&2
+            exit 1
+          fi
+          version=${RELEASE_VERSION#v}
+          package=sshw.$version.nupkg
+          gh release download "v$version" --repo "$GITHUB_REPOSITORY" --pattern "$package"
+          choco push "$package" --source https://push.chocolatey.org/ --api-key "$CHOCOLATEY_API_KEY"
