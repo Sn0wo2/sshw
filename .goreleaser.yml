@@ -40,10 +40,11 @@ scoops:
   - description: OpenSSH wrapper and SSH client configuration transformer
     homepage: https://github.com/Sn0wo2/sshw
     license: Apache-2.0
-    skip_upload: auto
+    skip_upload: '{{ if index .Env "SCOOP_TOKEN" }}auto{{ else }}true{{ end }}'
     repository:
       owner: Sn0wo2
-      name: sshw
+      name: situla
+      token: '{{ .Env.SCOOP_TOKEN }}'
     directory: bucket
 
 winget:
