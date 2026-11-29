@@ -17,6 +17,8 @@ func (secureCRTFormat) Parse(input io.Reader) (Targets, error) {
 		return nil, err
 	}
 	var protocol, host, user, port, identity string
+
+	var useGlobalKey bool
 	skip := 0
 	for line := range strings.SplitSeq(text, "\n") {
 		if skip > 0 {
@@ -41,6 +43,8 @@ func (secureCRTFormat) Parse(input io.Reader) (Targets, error) {
 			user = value
 		case `s:"identity filename v2"`:
 			identity = value
+		case `d:"use global public key"`:
+			useGlobalKey = value == "00000001"
 		case `d:"[ssh2] port"`:
 			port = value
 		case `z:"description"`:
@@ -67,7 +71,7 @@ func (secureCRTFormat) Parse(input io.Reader) (Targets, error) {
 	if err != nil {
 		return nil, err
 	}
-	if identity != "" {
+	if !useGlobalKey && identity != "" {
 		if !secureCRTIdentityPath(identity) {
 			return nil, fmt.Errorf("SecureCRT SSH2 session %q has an unsupported identity path", host)
 		}
