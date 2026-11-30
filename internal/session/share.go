@@ -2,30 +2,35 @@ package session
 
 import (
 	"bytes"
-	"crypto/ed25519"
-	"crypto/rand"
-	"crypto/sha256"
-	"crypto/subtle"
-	"crypto/tls"
-	"crypto/x509"
-	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"math/big"
 	"net"
-	"net/netip"
+	"os"
+	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
+	"uuid"
 
-	"github.com/Sn0wo2/sshw/pkg/plugin"
-	"github.com/Sn0wo2/sshw/pkg/terminal"
+	"github.com/Sn0wo2/sshw/internal/ssh"
+	"github.com/Sn0wo2/sshw/internal/terminal"
+
+	"golang.org/x/term"
 )
 
 const (
-	release       = 0x1d
+	requestAttach = iota + 1
+	requestRevoke
+	requestInfo
+)
+
+const (
+	detachKey     = 0x1d
 	droppedOutput = 0xffff
+	attachIdle    = 3 * time.Second
 )
 
 type Share struct {
@@ -37,103 +42,42 @@ type Share struct {
 	drained  chan struct{}
 }
 
-func Start(s plugin.Session, notice io.Writer) (*Share, error) {
-	pub, key, err := ed25519.GenerateKey(nil)
+func Start(m *ssh.Managed, notice io.Writer, destination, mux string, notify func(event, id string)) (*Share, error) {
+	dir, err := socketDir()
 	if err != nil {
 		return nil, err
 	}
 
-	now := time.Now()
-	cert := &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: now.Add(-time.Minute), NotAfter: now.Add(24 * time.Hour)}
+	id := uuid.New().String()
 
-	der, err := x509.CreateCertificate(nil, cert, cert, pub, key)
+	info, err := json.Marshal(Info{ID: id, Destination: destination, Mux: mux})
 	if err != nil {
 		return nil, err
 	}
 
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	listener, err := net.Listen("unix", filepath.Join(dir, id))
 	if err != nil {
 		return nil, err
 	}
 
-	share := &Share{listener: listener, input: s.Stdin()}
-	fingerprint := sha256.Sum256(der)
-
-	var proof [64]byte
-	copy(proof[:32], fingerprint[:])
-	token := proof[32:]
-	rand.Read(token)
-
-	ticket := base64.RawURLEncoding.EncodeToString(proof[:])
-	if _, err := fmt.Fprintf(notice, "\r\nPrivate ticket: %s/%s\r\nAgent: sshw attach | End sharing: sshw revoke\r\n", listener.Addr(), ticket); err != nil {
-		share.Close()
+	if _, err := fmt.Fprintf(notice, "Session: %s  Mux: %s\r\n", id, mux); err != nil {
+		_ = listener.Close()
 
 		return nil, err
 	}
 
-	config := &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}, MinVersion: tls.VersionTLS13}
+	attached := func() {}
 
-	go func() {
-		slots := make(chan struct{}, 16)
+	if notify != nil {
+		notify("start", id)
 
-		for {
-			raw, err := listener.Accept()
-			if err != nil {
-				return
-			}
+		attached = func() { notify("attach", id) }
+	}
 
-			select {
-			case slots <- struct{}{}:
-			default:
-				_ = raw.Close()
+	s := &Share{listener: listener, input: m.Stdin()}
+	go s.serve(listener, m, append(info, '\n'), attached)
 
-				continue
-			}
-
-			go func() {
-				defer func() { <-slots }()
-
-				_ = raw.SetDeadline(time.Now().Add(3 * time.Second))
-				conn := tls.Server(raw, config)
-
-				var request [33]byte
-				if _, err := io.ReadFull(conn, request[:]); err != nil || subtle.ConstantTimeCompare(token, request[1:]) != 1 {
-					_ = raw.Close()
-
-					return
-				}
-
-				share.mu.Lock()
-				if share.listener != nil && request[0] == 2 {
-					share.closeLocked()
-					share.mu.Unlock()
-
-					_, _ = conn.Write([]byte{1})
-					_ = raw.Close()
-
-					return
-				}
-
-				if share.listener == nil || share.peer != nil || request[0] != 1 {
-					share.mu.Unlock()
-
-					_ = raw.Close()
-
-					return
-				}
-
-				share.peer = raw
-				drained := make(chan struct{})
-				share.drained = drained
-				sub := s.SubscribeStdout()
-
-				share.mu.Unlock()
-				go share.forward(conn, sub, drained)
-			}()
-		}
-	}()
-
-	return share, nil
+	return s, nil
 }
 
 func (s *Share) Write(p []byte) (int, error) {
@@ -158,128 +102,151 @@ func (s *Share) Finish() {
 	s.mu.Unlock()
 
 	if drained != nil {
-		timer := time.NewTimer(time.Second)
-		defer timer.Stop()
-
 		select {
 		case <-drained:
-		case <-timer.C:
+		case <-time.After(time.Second):
 		}
 	}
 
 	s.Close()
 }
 
-func Attach(ticket []byte, revoke bool, input io.Reader, output io.Writer) error {
-	address, encoded, _ := bytes.Cut(bytes.TrimSpace(ticket), []byte("/"))
-	addr, err := netip.ParseAddrPort(string(address))
+func (s *Share) serve(listener net.Listener, m *ssh.Managed, info []byte, attached func()) {
+	slots := make(chan struct{}, 16)
 
-	var proof [64]byte
-	if err != nil || addr.Port() == 0 || addr.Addr() != netip.AddrFrom4([4]byte{127, 0, 0, 1}) ||
-		len(encoded) != base64.RawURLEncoding.EncodedLen(len(proof)) {
-		return errors.New("invalid local share ticket")
+	for {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+
+		select {
+		case slots <- struct{}{}:
+			go func() {
+				defer func() { <-slots }()
+
+				s.handle(conn, m, info, attached)
+			}()
+		default:
+			_ = conn.Close()
+		}
 	}
+}
 
-	if n, err := base64.RawURLEncoding.Decode(proof[:], encoded); err != nil || n != len(proof) {
-		return errors.New("invalid local share ticket")
-	}
-
-	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 3 * time.Second}, "tcp4", addr.String(), &tls.Config{
-		MinVersion:         tls.VersionTLS13,
-		InsecureSkipVerify: true, //nolint:gosec // VerifyConnection pins the ephemeral certificate from the ticket.
-		VerifyConnection: func(state tls.ConnectionState) error {
-			if len(state.PeerCertificates) != 0 && sha256.Sum256(state.PeerCertificates[0].Raw) == [32]byte(proof[:32]) {
-				return nil
-			}
-
-			return errors.New("share server does not match ticket")
-		},
-	})
-	if err != nil {
-		return err
-	}
-	defer func() { _ = conn.NetConn().Close() }()
-
+func (s *Share) handle(conn net.Conn, m *ssh.Managed, info []byte, attached func()) {
 	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
 
-	var request [33]byte
+	var request [1]byte
+	if _, err := io.ReadFull(conn, request[:]); err != nil {
+		_ = conn.Close()
 
-	request[0] = 1
+		return
+	}
+
+	if request[0] == requestInfo {
+		_, _ = conn.Write(info)
+		_ = conn.Close()
+
+		return
+	}
+
+	s.mu.Lock()
+
+	if s.listener != nil && request[0] == requestAttach && s.peer == nil {
+		s.peer = conn
+		drained := make(chan struct{})
+		s.drained = drained
+		sub := m.SubscribeStdout()
+		s.mu.Unlock()
+
+		go s.forward(conn, sub, drained, attached)
+
+		return
+	}
+
+	revoke := s.listener != nil && request[0] == requestRevoke
 	if revoke {
-		request[0] = 2
+		s.closeLocked()
 	}
 
-	copy(request[1:], proof[32:])
-
-	if _, err := conn.Write(request[:]); err != nil {
-		return err
-	}
-
-	var ack [1]byte
-	if _, err := io.ReadFull(conn, ack[:]); err != nil || ack[0] != 1 {
-		return errors.New("share ticket rejected or terminal already controlled")
-	}
+	s.mu.Unlock()
 
 	if revoke {
-		return nil
+		_, _ = conn.Write([]byte{1})
 	}
+
+	_ = conn.Close()
+}
+
+func (s *Share) forward(conn net.Conn, sub *ssh.Subscription, drained chan struct{}, attached func()) {
+	defer func() {
+		_ = conn.Close()
+		sub.Close()
+
+		s.mu.Lock()
+		s.peer = nil
+		s.mu.Unlock()
+	}()
+
+	if _, err := conn.Write([]byte{1}); err != nil {
+		close(drained)
+
+		return
+	}
+
+	attached()
 
 	_ = conn.SetDeadline(time.Time{})
 
-	restore, err := terminal.RawInput()
-	if err != nil {
-		return err
-	}
-	defer restore()
-	defer terminal.EnableOutput()()
-
-	if _, err := io.WriteString(output, "Attached. Ctrl+] detaches.\r\n"); err != nil {
-		return err
-	}
-
 	go func() {
-		defer func() { _ = conn.NetConn().Close() }()
+		defer close(drained)
+		defer func() { _ = conn.Close() }()
 
-		var buf [4096]byte
-		for {
-			n, err := input.Read(buf[:])
-			if i := bytes.IndexByte(buf[:n], release); i >= 0 {
-				_, _ = conn.Write(buf[:i])
+		var (
+			length  [2]byte
+			dropped bool
+		)
 
+		for p := range sub.Chunks() {
+			if dropped = len(p) >= droppedOutput; dropped {
+				break
+			}
+
+			_ = conn.SetWriteDeadline(time.Now().Add(3 * time.Second))
+
+			binary.BigEndian.PutUint16(length[:], uint16(len(p))) //nolint:gosec // The frame length is bounded above.
+
+			if _, err := conn.Write(length[:]); err != nil {
 				return
 			}
 
-			if n != 0 {
-				if _, err := conn.Write(buf[:n]); err != nil {
-					return
-				}
-			}
-
-			if err != nil {
+			if _, err := conn.Write(p); err != nil {
 				return
 			}
 		}
+
+		clear(length[:])
+
+		if dropped || sub.Lagged() {
+			binary.BigEndian.PutUint16(length[:], droppedOutput)
+		}
+
+		_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
+		_, _ = conn.Write(length[:])
 	}()
 
-	var length [2]byte
-	for {
-		if _, err := io.ReadFull(conn, length[:]); err != nil {
-			if errors.Is(err, net.ErrClosed) || errors.Is(err, io.EOF) {
-				return nil
-			}
+	var buf [4096]byte
 
-			return err
+	for {
+		n, err := conn.Read(buf[:])
+		if n != 0 {
+			if _, err := s.write(buf[:n], conn); err != nil {
+				return
+			}
 		}
 
-		switch n := binary.BigEndian.Uint16(length[:]); n {
-		case 0:
-			return nil
-		case droppedOutput:
-			return errors.New("shared terminal output was dropped")
-		default:
-			if _, err := io.CopyN(output, conn, int64(n)); err != nil {
-				return err
-			}
+		if err != nil {
+			return
 		}
 	}
 }
@@ -300,84 +267,155 @@ func (s *Share) write(p []byte, peer net.Conn) (int, error) {
 	defer s.writeMu.Unlock()
 
 	s.mu.Lock()
-	active := s.listener != nil && s.peer != nil
-	allowed := active && s.peer == peer
+	attached := s.listener != nil && s.peer != nil
+	blocked := attached && peer != s.peer || !attached && peer != nil
 	s.mu.Unlock()
 
-	if peer != nil && !allowed || peer == nil && active {
+	if blocked {
 		return len(p), nil
 	}
 
 	return s.input.Write(p)
 }
 
-func (s *Share) forward(conn *tls.Conn, sub plugin.Output, drained chan struct{}) {
-	raw := conn.NetConn()
-	defer func() {
-		_ = raw.Close()
-		_ = sub.Close()
-
-		s.mu.Lock()
-		s.peer = nil
-		s.mu.Unlock()
-	}()
-
-	if _, err := conn.Write([]byte{1}); err != nil {
-		close(drained)
-
-		return
+func Revoke(id string) error {
+	conn, err := request(id, requestRevoke)
+	if err == nil {
+		_ = conn.Close()
 	}
+
+	return err
+}
+
+func Attach(id string) error {
+	conn, err := request(id, requestAttach)
+	if err != nil {
+		return err
+	}
+
+	defer func() { _ = conn.Close() }()
 
 	_ = conn.SetDeadline(time.Time{})
 
+	restore, err := terminal.Raw()
+	if err != nil {
+		return err
+	}
+
+	defer restore()
+
+	var inputEOF atomic.Bool
+
+	piped := !term.IsTerminal(int(os.Stdin.Fd()))
+
 	go func() {
-		defer close(drained)
-		defer func() { _ = raw.Close() }()
+		var (
+			buf      [4096]byte
+			previous byte
+		)
 
-		var length [2]byte
+		for {
+			n, err := os.Stdin.Read(buf[:])
+			if piped {
+				line := buf[:0]
+				for _, b := range buf[:n] {
+					if b != '\n' {
+						line = append(line, b)
+					} else if previous != '\r' {
+						line = append(line, '\r')
+					}
 
-		for p := range sub.Chunks() {
-			if len(p) >= droppedOutput {
-				binary.BigEndian.PutUint16(length[:], droppedOutput)
-				_, _ = conn.Write(length[:])
+					previous = b
+				}
+
+				n = len(line)
+			} else if i := bytes.IndexByte(buf[:n], detachKey); i >= 0 {
+				_, _ = conn.Write(buf[:i])
+
+				break
+			}
+
+			if n != 0 {
+				if _, err := conn.Write(buf[:n]); err != nil {
+					break
+				}
+			}
+
+			if errors.Is(err, io.EOF) {
+				inputEOF.Store(true)
+
+				_ = conn.SetReadDeadline(time.Now().Add(attachIdle))
 
 				return
 			}
 
-			_ = conn.SetWriteDeadline(time.Now().Add(3 * time.Second))
-
-			binary.BigEndian.PutUint16(length[:], uint16(len(p))) //nolint:gosec // The frame length is bounded above.
-
-			if _, err := conn.Write(length[:]); err != nil {
-				return
-			}
-
-			if _, err := conn.Write(p); err != nil {
-				return
+			if err != nil {
+				break
 			}
 		}
 
-		clear(length[:])
-
-		if sub.Err() != nil {
-			binary.BigEndian.PutUint16(length[:], droppedOutput)
-		}
-
-		_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
-		_, _ = conn.Write(length[:])
+		_ = conn.Close()
 	}()
 
-	var buf [4096]byte
+	var length [2]byte
+
 	for {
-		n, err := conn.Read(buf[:])
-		if n != 0 {
-			if _, writeErr := s.write(buf[:n], raw); writeErr != nil {
-				return
+		if _, err := io.ReadFull(conn, length[:]); err != nil {
+			if errors.Is(err, net.ErrClosed) || errors.Is(err, io.EOF) ||
+				inputEOF.Load() && errors.Is(err, os.ErrDeadlineExceeded) {
+				return nil
 			}
+
+			return err
 		}
 
-		if err != nil {
-			return
+		switch n := binary.BigEndian.Uint16(length[:]); n {
+		case 0:
+			return nil
+		case droppedOutput:
+			return errors.New("shared terminal output was dropped")
+		default:
+			if inputEOF.Load() {
+				_ = conn.SetReadDeadline(time.Now().Add(attachIdle))
+			}
+
+			if _, err := io.CopyN(os.Stdout, conn, int64(n)); err != nil {
+				return err
+			}
 		}
 	}
+}
+
+func request(id string, kind byte) (net.Conn, error) {
+	sessionID, err := uuid.Parse(id)
+	if err != nil {
+		return nil, errors.New("invalid session ID")
+	}
+
+	dir, err := socketDir()
+	if err != nil {
+		return nil, err
+	}
+
+	conn, err := net.DialTimeout("unix", filepath.Join(dir, sessionID.String()), 3*time.Second)
+	if err != nil {
+		return nil, err
+	}
+
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+
+	if _, err := conn.Write([]byte{kind}); err != nil {
+		_ = conn.Close()
+
+		return nil, err
+	}
+
+	var ack [1]byte
+	if _, err := io.ReadFull(conn, ack[:]); err != nil || ack[0] != 1 {
+		_ = conn.Close()
+
+		return nil, errors.New("session unavailable or terminal already controlled")
+	}
+
+	return conn, nil
 }

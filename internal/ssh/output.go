@@ -2,78 +2,75 @@ package ssh
 
 import (
 	"bytes"
-	"errors"
 	"sync"
-
-	"github.com/Sn0wo2/sshw/pkg/plugin"
+	"sync/atomic"
 )
 
-type output struct {
-	mu     sync.Mutex
-	subs   map[*subscription]struct{}
-	closed bool
+type broadcast struct {
+	mu   sync.Mutex
+	subs map[*Subscription]struct{}
 }
 
-type subscription struct {
-	output *output
-	chunks chan []byte
-	err    error
-}
+func (b *broadcast) subscribe() *Subscription {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 
-func (o *output) Subscribe() plugin.Output {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	s := &subscription{output: o, chunks: make(chan []byte, 32)}
-	if o.closed {
+	s := &Subscription{source: b, chunks: make(chan []byte, 32)}
+	if b.subs == nil {
 		close(s.chunks)
 	} else {
-		if o.subs == nil {
-			o.subs = make(map[*subscription]struct{})
-		}
-		o.subs[s] = struct{}{}
+		b.subs[s] = struct{}{}
 	}
+
 	return s
 }
 
-func (o *output) Write(p []byte) {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	for s := range o.subs {
+func (b *broadcast) write(p []byte) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	for s := range b.subs {
 		if len(s.chunks) == cap(s.chunks) {
-			s.err = errors.New("SSH output subscriber fell behind")
-			delete(o.subs, s)
+			s.lagged.Store(true)
+			delete(b.subs, s)
 			close(s.chunks)
+
 			continue
 		}
+
 		s.chunks <- bytes.Clone(p)
 	}
 }
 
-func (o *output) Close() {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	o.closed = true
-	for s := range o.subs {
+func (b *broadcast) close() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	for s := range b.subs {
 		close(s.chunks)
 	}
-	clear(o.subs)
+
+	b.subs = nil
 }
 
-func (s *subscription) Chunks() <-chan []byte { return s.chunks }
-
-func (s *subscription) Err() error {
-	s.output.mu.Lock()
-	defer s.output.mu.Unlock()
-	return s.err
+type Subscription struct {
+	source *broadcast
+	chunks chan []byte
+	lagged atomic.Bool
 }
 
-func (s *subscription) Close() error {
-	o := s.output
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	if _, ok := o.subs[s]; ok {
-		delete(o.subs, s)
+func (s *Subscription) Chunks() <-chan []byte { return s.chunks }
+
+func (s *Subscription) Lagged() bool { return s.lagged.Load() }
+
+func (s *Subscription) Close() {
+	b := s.source
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if _, ok := b.subs[s]; ok {
+		delete(b.subs, s)
 		close(s.chunks)
 	}
-	return nil
 }

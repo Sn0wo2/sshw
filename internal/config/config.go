@@ -10,78 +10,21 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/Sn0wo2/sshw/pkg/plugin"
+	"github.com/Sn0wo2/sshw/internal/plugin"
 
 	"github.com/Sn0wo2/ordo"
 	"github.com/Sn0wo2/ordo/format"
 	"github.com/pelletier/go-toml/v2"
 )
 
+var jsonOptions = []jsonv2.Options{json.DefaultOptionsV1(), jsonv2.RejectUnknownMembers(true)}
+
 type Config struct {
 	SSHBinPath        string
 	Hosts             []Host
 	CredentialCommand []string
-	PromptPatterns    map[string]string
-	PromptLimit       int
 	Plugins           map[string]map[string]any
-	pluginFormat      string
-}
-
-type pluginConfig struct {
-	settings map[string]any
-	format   string
-	id       string
-}
-
-func (c Config) Plugin(id string) plugin.Config {
-	return pluginConfig{settings: c.Plugins[id], format: c.pluginFormat, id: id}
-}
-
-func (c pluginConfig) Enabled() (bool, bool, error) {
-	value, ok := c.settings["Enabled"]
-	if lower, exists := c.settings["enabled"]; exists {
-		if ok {
-			return false, false, fmt.Errorf("plugin %q needs a single boolean Enabled field", c.id)
-		}
-
-		value, ok = lower, true
-	}
-	if !ok {
-		return false, false, nil
-	}
-	enabled, valid := value.(bool)
-	if !valid {
-		return false, false, fmt.Errorf("plugin %q needs a single boolean Enabled field", c.id)
-	}
-	return enabled, true, nil
-}
-
-func (c pluginConfig) Decode(dst any) error {
-	if len(c.settings) == 0 {
-		return nil
-	}
-	settings := maps.Clone(c.settings)
-	delete(settings, "Enabled")
-	delete(settings, "enabled")
-	if len(settings) == 0 {
-		return nil
-	}
-	var err error
-	if c.format == ".json" {
-		var data []byte
-		if data, err = json.Marshal(settings); err == nil {
-			err = jsonv2.Unmarshal(data, dst, json.DefaultOptionsV1(), jsonv2.RejectUnknownMembers(true))
-		}
-	} else {
-		var data []byte
-		if data, err = toml.Marshal(settings); err == nil {
-			err = toml.NewDecoder(bytes.NewReader(data)).DisallowUnknownFields().Decode(dst)
-		}
-	}
-	if err != nil {
-		return fmt.Errorf("plugin %q: %w", c.id, err)
-	}
-	return nil
+	format            string
 }
 
 type Host struct {
@@ -89,115 +32,127 @@ type Host struct {
 	SSHBinPath    string
 	HostRegex     string
 	HostnameRegex string
-	Prompts       []Prompt
-	Login         []Login
-	Rules         []Rule
+	Plugins       map[string]map[string]any
 }
 
-type Rule struct {
-	Kind       string
-	Pattern    string
-	Credential string
-	Limit      int
-	Timeout    string
-}
-
-type Login struct {
-	Mode       string
-	Pattern    string
-	Credential string
-	Limit      int
-	Timeout    string
-	legacy     bool
-}
-
-func (l Login) Legacy() bool { return l.legacy }
-
-type Prompt struct {
-	Login
-	Hint     string
-	Triggers []string
-}
-
-func Load(pluginDefaults map[string]map[string]any) (Config, error) {
+func Load() (Config, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return Config{}, err
 	}
-	dir := filepath.Join(home, ".ssh", "sshw")
-	loader := ordo.Loader[Config]{
-		Default: &Config{
-			Plugins: pluginDefaults,
-			PromptPatterns: map[string]string{
-				"password":   `(?i)[^\r\n ]+@[^\r\n ]+'s password:[ \t]*$`,
-				"passphrase": `(?i)enter passphrase for key [^\r\n]+:[ \t]*$`,
-				"sudo":       `(?i)\[sudo\] password for [^\r\n]+:[ \t]*$`,
-				"su":         `(?m)^Password:[ \t]*$`,
-			},
-			PromptLimit: 1,
-		},
-		Formats: []format.Format[Config]{
-			format.NewFormatter[Config]("TOML", []string{".toml"}, 0, func(data []byte, dst any) error {
-				return toml.NewDecoder(bytes.NewReader(data)).DisallowUnknownFields().Decode(dst)
-			}, toml.Marshal),
-			format.JSON[Config](json.DefaultOptionsV1(), jsonv2.RejectUnknownMembers(true)),
-		},
-		Merge: func(base *Config, f format.Format[Config], data []byte) (*Config, error) {
-			defaults := base.Plugins
-			base.Plugins = nil
-			if err := f.Unmarshal(data, base); err != nil {
-				return nil, err
-			}
-			if defaults == nil {
-				return base, nil
-			}
-			for id, settings := range base.Plugins {
-				if existing := defaults[id]; existing != nil {
-					maps.Copy(existing, settings)
-				} else {
-					defaults[id] = settings
-				}
-			}
-			base.Plugins = defaults
-			return base, nil
-		},
-	}
-	cfg, path, err := loader.Load(filepath.Join(dir, "config.toml"))
+
+	loader := ordo.Loader[Config]{Formats: []format.Format[Config]{
+		format.NewFormatter[Config]("TOML", []string{".toml"}, 0, decodeTOML, toml.Marshal),
+		format.JSON[Config](jsonOptions...),
+	}}
+
+	cfg, path, err := loader.Load(filepath.Join(home, ".ssh", "sshw", "config.toml"))
 	if errors.Is(err, os.ErrNotExist) {
-		return *loader.Default, nil
+		return Config{}, nil
 	}
+
+	if err == nil && len(cfg.CredentialCommand) > 0 && !filepath.IsAbs(cfg.CredentialCommand[0]) {
+		err = errors.New("CredentialCommand requires an absolute executable path")
+	}
+
 	if err != nil {
 		return Config{}, fmt.Errorf("%s: %w", filepath.Base(path), err)
 	}
-	cfg.migrate()
-	if len(cfg.CredentialCommand) > 0 && !filepath.IsAbs(cfg.CredentialCommand[0]) {
-		return Config{}, fmt.Errorf("%s: CredentialCommand requires an absolute executable path", filepath.Base(path))
-	}
-	if cfg.PromptLimit < 1 {
-		return Config{}, fmt.Errorf("%s: PromptLimit must be positive", filepath.Base(path))
-	}
-	cfg.pluginFormat = filepath.Ext(path)
+
+	cfg.format = filepath.Ext(path)
+
 	return *cfg, nil
 }
 
-func (c *Config) migrate() {
-	for i := range c.Hosts {
-		host := &c.Hosts[i]
-		for _, rule := range host.Rules {
-			pattern := rule.Pattern
-			if pattern == "" {
-				pattern = c.PromptPatterns[rule.Kind]
-			}
-			login := Login{Pattern: pattern, Credential: rule.Credential, Limit: rule.Limit, Timeout: rule.Timeout, legacy: true}
-			switch rule.Kind {
-			case "password", "passphrase":
-				login.Mode = "auto"
-				host.Login = append(host.Login, login)
-			default:
-				host.Prompts = append(host.Prompts, Prompt{Login: login})
-			}
-		}
-		host.Rules = nil
+func (c Config) Plugin(id string) plugin.Config {
+	return pluginConfig{id: id, format: c.format, settings: c.Plugins[id]}
+}
+
+func (c Config) HostPlugin(host Host, id string) plugin.Config {
+	return pluginConfig{id: id, format: c.format, settings: host.Plugins[id]}
+}
+
+func (c Config) ScopePlugin(host Host, item plugin.Loaded) (plugin.Loaded, error) {
+	if !item.Enabled {
+		return item, nil
 	}
-	c.PromptPatterns = nil
+
+	id := item.Metadata.ID
+	local := pluginConfig{id: id, format: c.format, settings: host.Plugins[id]}
+
+	enabled, explicit, err := local.Enabled()
+
+	switch {
+	case err != nil:
+		return item, err
+	case explicit && !enabled:
+		item.Enabled, item.Instance = false, nil
+	case len(local.settings) != 0:
+		settings := make(map[string]any, len(c.Plugins[id])+len(local.settings))
+		maps.Copy(settings, c.Plugins[id])
+		maps.Copy(settings, local.settings)
+		local.settings = settings
+		item.Config = local
+	}
+
+	return item, nil
+}
+
+func decodeTOML(data []byte, dst any) error {
+	return toml.NewDecoder(bytes.NewReader(data)).DisallowUnknownFields().Decode(dst)
+}
+
+type pluginConfig struct {
+	id       string
+	format   string
+	settings map[string]any
+}
+
+func (c pluginConfig) Enabled() (bool, bool, error) {
+	value, upper := c.settings["Enabled"]
+
+	lower, hasLower := c.settings["enabled"]
+	if !upper && !hasLower {
+		return false, false, nil
+	}
+
+	if !upper {
+		value = lower
+	}
+
+	enabled, ok := value.(bool)
+	if !ok || upper && hasLower {
+		return false, false, fmt.Errorf("plugin %q needs a single boolean Enabled field", c.id)
+	}
+
+	return enabled, true, nil
+}
+
+func (c pluginConfig) Decode(dst any) error {
+	settings := maps.Clone(c.settings)
+	delete(settings, "Enabled")
+	delete(settings, "enabled")
+
+	if len(settings) == 0 {
+		return nil
+	}
+
+	var (
+		data []byte
+		err  error
+	)
+
+	if c.format == ".json" {
+		if data, err = json.Marshal(settings); err == nil {
+			err = jsonv2.Unmarshal(data, dst, jsonOptions...)
+		}
+	} else if data, err = toml.Marshal(settings); err == nil {
+		err = decodeTOML(data, dst)
+	}
+
+	if err != nil {
+		return fmt.Errorf("plugin %q: %w", c.id, err)
+	}
+
+	return nil
 }

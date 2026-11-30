@@ -7,280 +7,155 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/Sn0wo2/sshw/internal/config"
-	"github.com/Sn0wo2/sshw/internal/expect"
-	"github.com/Sn0wo2/sshw/pkg/plugin"
-	"github.com/Sn0wo2/sshw/pkg/terminal"
-
-	"golang.org/x/term"
+	"github.com/Sn0wo2/sshw/internal/plugin"
+	"github.com/Sn0wo2/sshw/internal/terminal"
 )
 
-const maxExecOutput = 1 << 20
-
-type managed struct {
-	input       io.WriteCloser
-	stdout      output
+type Managed struct {
+	input       *sessionInput
+	stdout      broadcast
 	pty         *terminal.Terminal
-	mu          sync.Mutex
-	size        terminal.Size
-	initialSize terminal.Size
-	events      map[chan plugin.Event]struct{}
-	host        plugin.Host
+	destination string
 	path        string
-	background  []string
+	fresh       bool
 	lifetime    context.Context
-	cancel      context.CancelFunc
-	exit        plugin.Exit
+	code        int
+	err         error
 }
 
-var _ plugin.Session = (*managed)(nil)
-
-func (args Arguments) Start(executable string, size terminal.Size, stdout io.Writer, quiet, share bool, auth plugin.Authentication, cfg config.Config) (*managed, error) {
-	host, index := args.Destination()
-	if host == "" || index != len(args)-1 || index != 0 || strings.HasPrefix(args[0], "-") {
-		return nil, errors.New("managed SSH requires a single destination without command-line options")
-	}
-	if stdout == nil {
-		stdout = io.Discard
-	}
-	if !size.Valid() {
-		return nil, errors.New("invalid SSH terminal size")
-	}
-
-	cmd := exec.Command(executable, "-tt", "--", args[0])
-	if share {
-		cmd.Args = slices.Insert(cmd.Args, 2, "-e", "none")
-		auth.Prompt = nil
-	}
+func (args Arguments) Start(executable string, size terminal.Size, stdout io.Writer, quiet bool, auth plugin.Authentication, cfg config.Config) (*Managed, error) {
+	cmd := exec.Command(executable, "-tt", "-e", "none", "--", args[0]) //nolint:gosec // G204: runs the selected OpenSSH client.
 
 	rules, cleanup, err := args.configure(cmd, quiet, auth, cfg)
 	if err != nil {
 		return nil, err
 	}
-	background := []string{
-		"-T", "-n", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
-		"-o", "ControlMaster=no", "-o", "ClearAllForwardings=yes",
-		"-o", "PermitLocalCommand=no", "-o", "RemoteCommand=none",
-	}
-	if rules.RequiresFreshConnection() {
-		background = append(background, "-o", "ControlPath=none")
-	}
-	lifetime, cancel := context.WithCancel(context.Background())
-	s := &managed{
-		size: size, initialSize: size, host: plugin.Host{Destination: args[0], Hostname: host},
-		path: cmd.Path, background: append(background, "--", args[0]), lifetime: lifetime, cancel: cancel,
-	}
-	if err := s.startPTY(cmd, size, stdout, rules, cleanup); err != nil {
-		cancel()
+
+	t, err := terminal.Start(cmd, size)
+	if err != nil {
 		cleanup()
+
 		return nil, err
 	}
+
+	input := &sessionInput{sender: sender{out: t}, rules: rules, notice: &notice{out: stdout}}
+	lifetime, cancel := context.WithCancel(context.Background())
+	s := &Managed{
+		input: input, stdout: broadcast{subs: make(map[*Subscription]struct{})}, pty: t,
+		destination: args[0], path: cmd.Path, fresh: rules.RequiresFreshConnection(), lifetime: lifetime,
+	}
+
+	go func() {
+		output := diagnosticOutput{out: input.notice}
+		code, err := t.Drain(func(p []byte) error {
+			if _, err := output.Write(p); err != nil {
+				return err
+			}
+
+			rules.Feed(p, input.Send, input.notice.Show)
+			s.stdout.write(p)
+
+			return nil
+		})
+
+		s.code, s.err = code, errors.Join(err, output.flush())
+		_ = t.Close()
+		_ = input.notice.Clear()
+
+		cleanup()
+		s.stdout.close()
+		cancel()
+	}()
+
 	return s, nil
 }
 
-func (s *managed) Events() (<-chan plugin.Event, func()) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	ch := make(chan plugin.Event, 3)
-	ch <- plugin.Event{Kind: plugin.Started, Size: s.initialSize}
-	select {
-	case <-s.lifetime.Done():
-		ch <- plugin.Event{Kind: plugin.Exited, Size: s.size, Exit: s.exit}
-		close(ch)
-	default:
-		if s.size != s.initialSize {
-			ch <- plugin.Event{Kind: plugin.Resized, Size: s.size}
-		}
-		if s.events == nil {
-			s.events = make(map[chan plugin.Event]struct{})
-		}
-		s.events[ch] = struct{}{}
-	}
-	return ch, func() {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if _, ok := s.events[ch]; ok {
-			delete(s.events, ch)
-			close(ch)
-		}
-	}
+func (s *Managed) Stdin() io.WriteCloser { return s.input }
+
+func (s *Managed) SubscribeStdout() *Subscription { return s.stdout.subscribe() }
+
+func (s *Managed) Resize(size terminal.Size) error { return s.pty.Resize(size) }
+
+func (s *Managed) Stop() error { return s.pty.Stop() }
+
+func (s *Managed) Done() <-chan struct{} { return s.lifetime.Done() }
+
+func (s *Managed) Wait() (int, error) {
+	<-s.lifetime.Done()
+
+	return s.code, s.err
 }
 
-func (s *managed) Stdin() io.WriteCloser          { return s.input }
-func (s *managed) SubscribeStdout() plugin.Output { return s.stdout.Subscribe() }
-func (s *managed) SubscribeStderr() (plugin.Output, error) {
-	return nil, errors.New("PTY stderr is combined with stdout")
+func (s *Managed) Exec(ctx context.Context, command string) ([]byte, error) {
+	return s.exec(ctx, command)
 }
 
-func (s *managed) Resize(size terminal.Size) error {
-	if !size.Valid() {
-		return errors.New("invalid SSH terminal size")
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	select {
-	case <-s.lifetime.Done():
-		return os.ErrProcessDone
-	default:
-	}
-	if s.size == size {
-		return nil
-	}
-	if err := s.pty.Resize(size.Width, size.Height); err != nil {
-		return err
-	}
-	s.size = size
-	s.publish(plugin.Resized)
-	return nil
-}
-
-func (s *managed) Size() (terminal.Size, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.size, nil
-}
-
-func (s *managed) Host() plugin.Host     { return s.host }
-func (s *managed) Done() <-chan struct{} { return s.lifetime.Done() }
-func (s *managed) Wait() plugin.Exit     { <-s.lifetime.Done(); return s.exit }
-func (s *managed) Stop() error           { return s.pty.Stop() }
-
-func (s *managed) Exec(ctx context.Context, command string) ([]byte, error) {
-	return s.exec(ctx, command, nil)
-}
-
-func (s *managed) SharedExec(ctx context.Context) (string, func(context.Context, string) ([]byte, error), error) {
-	if slices.Contains(s.background, "ControlPath=none") {
+func (s *Managed) SharedExec(ctx context.Context) (string, func(context.Context, string) ([]byte, error), error) {
+	if s.fresh {
 		return "", s.Exec, nil
 	}
-	cmd := exec.CommandContext(ctx, s.path, "-G", "--", s.host.Destination)
+
+	cmd := exec.CommandContext(ctx, s.path, "-G", "--", s.destination) //nolint:gosec // G204: queries the selected OpenSSH client.
 	cmd.WaitDelay = time.Second
+
 	data, err := cmd.Output()
 	if err != nil {
 		return "", s.Exec, err
 	}
+
 	for line := range strings.SplitSeq(string(data), "\n") {
 		socket, ok := strings.CutPrefix(strings.TrimSpace(line), "controlpath ")
 		if ok && socket != "" && !strings.EqualFold(socket, "none") {
 			return s.path + "\x00" + socket, func(ctx context.Context, command string) ([]byte, error) {
-				return s.exec(ctx, command, []string{"-S", strings.ReplaceAll(socket, "%", "%%"), "-o", "ProxyCommand=false"})
+				return s.exec(ctx, command, "-S", strings.ReplaceAll(socket, "%", "%%"), "-o", "ProxyCommand=false")
 			}, nil
 		}
 	}
+
 	return "", s.Exec, nil
 }
 
-func (s *managed) startPTY(cmd *exec.Cmd, size terminal.Size, stdout io.Writer, rules expect.Expect, cleanup func()) error {
-	t, err := terminal.Start(cmd, size)
-	if err != nil {
-		return err
-	}
-	s.pty = t
-	input := &sessionInput{Input: terminal.Input{Writer: t}, filter: rules.Input}
-	s.input = input
-	var hint func(string) bool
-	if term.IsTerminal(int(os.Stdin.Fd())) && term.IsTerminal(int(os.Stdout.Fd())) {
-		notice := &terminal.Notice{Output: stdout}
-		stdout, hint = notice, notice.Show
-		input.notice = notice
-	}
-	go func() {
-		output := diagnosticOutput{out: stdout}
-		code, err := t.Drain(func(p []byte) error {
-			n, err := output.Write(p)
-			if err != nil {
-				return err
-			}
-			if n != len(p) {
-				return io.ErrShortWrite
-			}
-			rules.Feed(p, input.Send, hint)
-			s.stdout.Write(p)
-			return nil
-		}, drainTimeout)
-		err = errors.Join(err, output.flush())
-		_ = t.Close()
-		if input.notice != nil {
-			_ = input.notice.Clear()
-		}
-		cleanup()
-		s.finish(code, err)
-	}()
-	return nil
-}
-
-type sessionInput struct {
-	terminal.Input
-	filter func([]byte, func([]byte) error) error
-	notice *terminal.Notice
-}
-
-func (s *sessionInput) Write(p []byte) (int, error) {
-	if s.notice != nil {
-		_ = s.notice.Clear()
-	}
-	if err := s.filter(p, s.Send); err != nil {
-		return 0, err
-	}
-	return len(p), nil
-}
-
-func (s *sessionInput) Close() error { return s.Send([]byte{4}) }
-
-func (s *managed) finish(code int, err error) {
-	s.stdout.Close()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.exit = plugin.Exit{Code: code, Err: err}
-	s.publish(plugin.Exited)
-	s.cancel()
-}
-
-func (s *managed) publish(kind plugin.EventKind) {
-	for ch := range s.events {
-		if kind == plugin.Exited || len(ch) < cap(ch)-1 {
-			ch <- plugin.Event{Kind: kind, Size: s.size, Exit: s.exit}
-		}
-		if kind == plugin.Exited {
-			close(ch)
-		}
-	}
-	if kind == plugin.Exited {
-		clear(s.events)
-	}
-}
-
-func (s *managed) exec(ctx context.Context, command string, options []string) ([]byte, error) {
+func (s *Managed) exec(ctx context.Context, command string, options ...string) ([]byte, error) {
 	if s.lifetime.Err() != nil {
 		return nil, os.ErrProcessDone
 	}
-	if command == "" {
-		return nil, errors.New("SSH exec command cannot be empty")
+
+	if s.fresh {
+		options = append(options, "-o", "ControlPath=none")
 	}
+
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	defer context.AfterFunc(s.lifetime, cancel)()
-	cmd := exec.CommandContext(ctx, s.path, slices.Concat(options, s.background, []string{command})...)
+
+	cmd := exec.CommandContext(ctx, s.path, append(options, //nolint:gosec // G204: runs plugin commands through the selected OpenSSH client.
+		"-T", "-n", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ControlMaster=no",
+		"-o", "ClearAllForwardings=yes", "-o", "PermitLocalCommand=no", "-o", "RemoteCommand=none",
+		"--", s.destination, command)...)
 	cmd.WaitDelay = time.Second
-	var response execOutput
+
+	var response limitedBuffer
+
 	cmd.Stdout = &response
+
 	err := cmd.Run()
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
+
 	return response.Bytes(), err
 }
 
-type execOutput struct{ bytes.Buffer }
+type limitedBuffer struct{ bytes.Buffer }
 
-func (o *execOutput) Write(p []byte) (int, error) {
-	if len(p) > maxExecOutput-o.Len() {
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	if len(p) > 1<<20-b.Len() {
 		return 0, errors.New("SSH exec output exceeds 1 MiB")
 	}
-	return o.Buffer.Write(p)
+
+	return b.Buffer.Write(p)
 }

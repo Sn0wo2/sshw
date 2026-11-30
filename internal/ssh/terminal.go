@@ -5,103 +5,121 @@ import (
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"sync"
 	"sync/atomic"
-	"time"
 
-	"github.com/Sn0wo2/sshw/pkg/terminal"
-	"github.com/Sn0wo2/sshw/pkg/utils"
+	"github.com/Sn0wo2/sshw/internal/expect"
+	"github.com/Sn0wo2/sshw/internal/terminal"
+	"github.com/Sn0wo2/sshw/internal/utils"
 
 	"golang.org/x/term"
 )
 
-func (run execution) terminal() (code int, resultErr error) {
-	restore, err := terminal.RawInput()
+func runTerminal(cmd *exec.Cmd, rules *expect.Expect) (int, error) {
+	restore, err := terminal.Raw()
 	if err != nil {
 		return 1, err
 	}
+
 	defer restore()
-	defer terminal.EnableOutput()()
+
 	size := terminal.CurrentSize()
-	t, err := terminal.Start(run.cmd, size)
+
+	t, err := terminal.Start(cmd, size)
 	if err != nil {
 		return 1, err
 	}
-	defer t.Close()
-	defer terminal.WatchSize(size, func(s terminal.Size) { _ = t.Resize(s.Width, s.Height) })()
-	input := &terminal.Input{Writer: t}
-	var out io.Writer = os.Stdout
+
+	defer func() { _ = t.Close() }()
+	defer terminal.WatchSize(size, func(s terminal.Size) { _ = t.Resize(s) })()
+
+	input := &sessionInput{sender: sender{out: t}, rules: rules}
+	output := diagnosticOutput{out: os.Stdout}
+
 	var hint func(string) bool
-	accept := func(p []byte) error { return run.rules.Input(p, input.Send) }
+
 	if term.IsTerminal(int(os.Stdout.Fd())) {
-		notice := &terminal.Notice{Output: out}
-		out, hint = notice, notice.Show
-		defer notice.Clear()
-		accept = func(p []byte) error {
-			_ = notice.Clear()
-			return run.rules.Input(p, input.Send)
-		}
+		input.notice = &notice{out: os.Stdout}
+		output.out, hint = input.notice, input.notice.Show
+
+		defer func() { _ = input.notice.Clear() }()
 	}
-	go func() {
-		_, _ = io.Copy(inputWriter(accept), os.Stdin)
-	}()
-	output := diagnosticOutput{out: out}
-	defer func() { resultErr = errors.Join(resultErr, output.flush()) }()
-	return t.Drain(func(p []byte) error {
+
+	go func() { _, _ = io.Copy(input, os.Stdin) }()
+
+	code, err := t.Drain(func(p []byte) error {
 		if _, err := output.Write(p); err != nil {
 			return err
 		}
-		run.rules.Feed(p, input.Send, hint)
+
+		rules.Feed(p, input.Send, hint)
+
 		return nil
-	}, drainTimeout)
+	})
+
+	return code, errors.Join(err, output.flush())
 }
 
-func (run execution) redirected() (code int, resultErr error) {
-	cmd := run.cmd
+func runRedirected(cmd *exec.Cmd, rules *expect.Expect) (int, error) {
 	reader, writer, err := os.Pipe()
 	if err != nil {
 		return 1, err
 	}
-	defer reader.Close()
-	defer writer.Close()
-	cmd.Stdin = reader
-	input := &terminal.Input{Writer: writer}
+
+	defer func() { _ = reader.Close() }()
+	defer func() { _ = writer.Close() }()
+
+	input := &sender{out: writer}
 	responses := make(chan []byte, 16)
 	done := make(chan struct{})
 	ioErrors := make(chan error, 3)
-	var inputClosed atomic.Bool
-	var mu sync.Mutex
+
+	var (
+		inputClosed atomic.Bool
+		mu          sync.Mutex
+	)
+
 	observe := func(out io.Writer) inputWriter {
 		return func(p []byte) error {
 			if _, err := out.Write(p); err != nil {
 				ioErrors <- err
 				_ = cmd.Process.Kill()
+
 				return err
 			}
+
 			mu.Lock()
 			defer mu.Unlock()
-			if inputClosed.Load() {
-				return nil
+
+			if !inputClosed.Load() {
+				rules.Feed(p, func(secret []byte) error {
+					if len(responses) == cap(responses) {
+						return errors.New("SSH credential response queue is full")
+					}
+
+					response := bytes.Clone(secret)
+
+					response[len(response)-1] = '\n'
+					responses <- response
+
+					return nil
+				}, nil)
 			}
-			run.rules.Feed(p, func(secret []byte) error {
-				if len(responses) == cap(responses) {
-					return errors.New("SSH credential response queue is full")
-				}
-				response := bytes.Clone(secret)
-				response[len(response)-1] = '\n'
-				responses <- response
-				return nil
-			}, nil)
+
 			return nil
 		}
 	}
+
 	output := diagnosticOutput{out: os.Stderr}
-	defer func() { resultErr = errors.Join(resultErr, output.flush()) }()
-	cmd.Stdout, cmd.Stderr = observe(os.Stdout), observe(&output)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = reader, observe(os.Stdout), observe(&output)
+
 	if err := cmd.Start(); err != nil {
 		return 1, err
 	}
+
 	_ = reader.Close()
+
 	go func() {
 		for {
 			select {
@@ -113,30 +131,37 @@ func (run execution) redirected() (code int, resultErr error) {
 			}
 		}
 	}()
+
 	go func() {
 		buf := make([]byte, 8192)
+
 		for {
 			n, err := os.Stdin.Read(buf)
-			if n > 0 {
-				if input.Send(buf[:n]) != nil {
-					return
-				}
+			if n > 0 && input.Send(buf[:n]) != nil {
+				return
 			}
-			if err != nil {
-				if !errors.Is(err, io.EOF) {
-					ioErrors <- err
-					_ = cmd.Process.Kill()
-					return
-				}
+
+			switch {
+			case errors.Is(err, io.EOF):
 				inputClosed.Store(true)
 				_ = writer.Close()
+
+				return
+			case err != nil:
+				ioErrors <- err
+
+				_ = cmd.Process.Kill()
+
 				return
 			}
 		}
 	}()
-	err = cmd.Wait()
+
+	code, err := utils.ExitCode(cmd.Wait())
+
 	close(done)
 	_ = writer.Close()
+
 	for len(responses) > 0 {
 		select {
 		case secret := <-responses:
@@ -144,20 +169,10 @@ func (run execution) redirected() (code int, resultErr error) {
 		default:
 		}
 	}
-	code, waitErr := utils.ExitCode(err)
+
 	for len(ioErrors) > 0 {
-		waitErr = errors.Join(waitErr, <-ioErrors)
+		err = errors.Join(err, <-ioErrors)
 	}
-	return code, waitErr
-}
 
-const drainTimeout = 2 * time.Second
-
-type inputWriter func([]byte) error
-
-func (w inputWriter) Write(p []byte) (int, error) {
-	if err := w(p); err != nil {
-		return 0, err
-	}
-	return len(p), nil
+	return code, errors.Join(err, output.flush())
 }

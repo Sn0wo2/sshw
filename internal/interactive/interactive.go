@@ -2,183 +2,254 @@ package interactive
 
 import (
 	"context"
-	"errors"
+	"crypto/sha256"
+	"encoding/hex"
 	"io"
 	"os"
+	"runtime"
 	"sync"
 	"time"
 
 	"github.com/Sn0wo2/sshw/internal/config"
-	shared "github.com/Sn0wo2/sshw/internal/session"
+	"github.com/Sn0wo2/sshw/internal/plugin"
+	"github.com/Sn0wo2/sshw/internal/session"
 	"github.com/Sn0wo2/sshw/internal/ssh"
-	"github.com/Sn0wo2/sshw/pkg/plugin"
-	"github.com/Sn0wo2/sshw/pkg/terminal"
+	"github.com/Sn0wo2/sshw/internal/terminal"
 
+	"github.com/Sn0wo2/caelum"
 	"golang.org/x/term"
 )
 
 type display interface {
 	plugin.Renderer
 	io.Writer
-	Attach(plugin.Config, io.Writer) (time.Duration, error)
+	Attach(cfg plugin.Config, output io.Writer) (time.Duration, error)
 	DrawFooter(width, height int) error
 	Reset(height int) error
 	Rows() int
 }
 
 type collector interface {
-	Configure(plugin.Config) error
-	Run(context.Context, plugin.Renderer, func(context.Context, string) ([]byte, error)) error
+	Configure(cfg plugin.Config) error
+	Collect(ctx context.Context, render plugin.Renderer, key string, exec func(context.Context, string) ([]byte, error))
 }
 
-type sharedCollector interface {
-	RunShared(context.Context, plugin.Renderer, string, func(context.Context, string) ([]byte, error)) error
+type hooks interface {
+	BindSession(ctx context.Context, global, host plugin.Config, mux, destination string, remote func(context.Context, string) ([]byte, error)) (func(event, id string), error)
 }
 
-func Run(args ssh.Arguments, executable string, quiet, share bool, auth plugin.Authentication, cfg config.Config, view, footer plugin.Loaded) (int, error) {
-	if (!view.Enabled && !share) || len(args) != 1 || args[0] == "" || args[0][0] == '-' ||
+type startupOutput struct {
+	io.Writer
+
+	ready chan struct{}
+}
+
+func (o startupOutput) Write(p []byte) (int, error) {
+	<-o.ready
+
+	return o.Writer.Write(p)
+}
+
+func Run(args ssh.Arguments, executable string, quiet bool, auth plugin.Authentication, cfg config.Config, view, footer, hook plugin.Loaded) (int, error) {
+	if len(args) != 1 || args[0] == "" || args[0][0] == '-' ||
 		!term.IsTerminal(int(os.Stdin.Fd())) || !term.IsTerminal(int(os.Stdout.Fd())) {
-		if share {
-			return 1, errors.New("sshw share requires an interactive terminal and one destination")
-		}
 		return args.Run(executable, quiet, auth, cfg)
+	}
+
+	host, err := cfg.MatchHost(args.ExecutableDestination())
+	if err != nil {
+		return 1, err
 	}
 
 	size := terminal.CurrentSize()
-	if !share && (size.Height < 3 || size.Width < 2) {
-		return args.Run(executable, quiet, auth, cfg)
+
+	render, bar, refresh, err := attachFooter(cfg, host, view, footer, size)
+	if err != nil {
+		return 1, err
 	}
 
-	var (
-		render display
-		bar    collector
-		stdout io.Writer = os.Stdout
-	)
+	restore, err := terminal.Raw()
+	if err != nil {
+		return 1, err
+	}
 
-	refresh := 250 * time.Millisecond
+	defer restore()
 
-	if view.Enabled && size.Height >= 3 && size.Width >= 2 {
-		var ok bool
-
-		render, ok = view.Instance.(display)
-		if !ok {
-			return 1, errors.New("renderer plugin does not support interactive display")
-		}
-
-		var err error
-
-		refresh, err = render.Attach(view.Config, os.Stdout)
-		if err != nil {
-			return 1, err
-		}
-
+	var stdout io.Writer = os.Stdout
+	if render != nil {
 		stdout = render
 
-		bar, _ = footer.Instance.(collector)
-		if bar != nil {
-			if err := bar.Configure(footer.Config); err != nil {
-				return 1, err
-			}
-		}
-	}
-	restore, err := terminal.RawInput()
-	if err != nil {
-		return 1, err
-	}
-	defer restore()
-	defer terminal.EnableOutput()()
-
-	remoteSize := size
-
-	if render != nil {
 		defer func() { _ = render.Reset(terminal.CurrentSize().Height) }()
-
-		if err := render.DrawFooter(size.Width, size.Height); err != nil {
-			return 1, err
-		}
-
-		remoteSize.Height -= render.Rows()
 	}
 
-	session, err := args.Start(executable, remoteSize, stdout, quiet, share, auth, cfg)
+	remoteSize, err := layout(render, size)
 	if err != nil {
 		return 1, err
 	}
 
-	var sharing *shared.Share
-	if share {
-		sharing, err = shared.Start(session, stdout)
-		if err != nil {
-			if session.Stop() == nil {
-				_ = session.Wait()
-			}
+	ready := make(chan struct{})
 
-			return 1, err
-		}
-		defer sharing.Close()
+	s, err := args.Start(executable, remoteSize, startupOutput{Writer: stdout, ready: ready}, quiet, auth, cfg)
+	if err != nil {
+		return 1, err
 	}
+
+	probe, stop := context.WithTimeout(context.Background(), 3*time.Second)
+	key, exec, probeErr := s.SharedExec(probe)
+
+	stop()
+
+	mux := "-"
+
+	if key != "" {
+		sum := sha256.Sum256([]byte(key))
+		mux = hex.EncodeToString(sum[:8])
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	var collection sync.WaitGroup
-	if bar != nil {
-		collection.Go(func() {
-			if sharedBar, ok := bar.(sharedCollector); ok {
-				probe, stop := context.WithTimeout(ctx, 3*time.Second)
-				key, exec, err := session.SharedExec(probe)
-				stop()
-				if err != nil {
-					return
-				}
-				if key != "" {
-					if err := sharedBar.RunShared(ctx, render, key, exec); err != nil && ctx.Err() == nil {
-						_ = bar.Run(ctx, render, exec)
-					}
-					return
-				}
-			}
 
-			_ = bar.Run(ctx, render, session.Exec)
-		})
+	var notify func(event, id string)
+	if runner, ok := hook.Instance.(hooks); ok {
+		if notify, err = runner.BindSession(ctx, hook.Config, cfg.HostPlugin(host, hook.Metadata.ID), mux, args[0], s.Exec); err != nil {
+			_ = caelum.Warn("session hooks disabled", caelum.Err(err))
+		}
 	}
+
+	sharing, err := session.Start(s, stdout, args[0], mux, notify)
+
+	close(ready)
+
+	var input io.Writer = s.Stdin()
+
+	if err != nil {
+		_ = caelum.Warn("local session unavailable", caelum.Err(err))
+	} else {
+		defer sharing.Close()
+
+		input = sharing
+	}
+
+	var collection sync.WaitGroup
+	if bar != nil && probeErr == nil {
+		collection.Go(func() { bar.Collect(ctx, render, key, exec) })
+	}
+
+	abort := make(chan struct{})
+
 	go func() {
-		input := session.Stdin()
-		defer input.Close()
+		defer func() { _ = s.Stdin().Close() }()
 
 		if sharing != nil {
 			defer sharing.Close()
-
-			_, _ = io.Copy(sharing, os.Stdin)
-
-			return
 		}
-		_, _ = io.Copy(input, os.Stdin)
+
+		pump(input, abort)
 	}()
+
 	ticker := time.NewTicker(refresh)
 	defer ticker.Stop()
+
 	for {
 		select {
-		case <-session.Done():
+		case <-abort:
+			_ = s.Stop()
+
+			return 130, nil
+		case <-s.Done():
 			cancel()
 
 			if sharing != nil {
 				sharing.Finish()
 			}
+
 			collection.Wait()
-			exit := session.Wait()
-			return exit.Code, exit.Err
+
+			return s.Wait()
 		case <-ticker.C:
-			current := terminal.CurrentSize()
-			next := current
-			if render != nil && current.Height >= 3 && current.Width >= 2 {
-				_ = render.DrawFooter(current.Width, current.Height)
-				next.Height -= render.Rows()
-			} else if render != nil && current != size {
-				_ = render.Reset(current.Height)
+			next, _ := layout(render, terminal.CurrentSize())
+			_ = s.Resize(next)
+		}
+	}
+}
+
+func attachFooter(cfg config.Config, host config.Host, view, footer plugin.Loaded, size terminal.Size) (display, collector, time.Duration, error) {
+	view, err := cfg.ScopePlugin(host, view)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+
+	footer, err = cfg.ScopePlugin(host, footer)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+
+	render, ok := view.Instance.(display)
+	if !ok || size.Height < 3 || size.Width < 2 {
+		return nil, nil, 250 * time.Millisecond, nil
+	}
+
+	refresh, err := render.Attach(view.Config, os.Stdout)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+
+	bar, ok := footer.Instance.(collector)
+	if !ok {
+		return render, nil, refresh, nil
+	}
+
+	return render, bar, refresh, bar.Configure(footer.Config)
+}
+
+func layout(render display, size terminal.Size) (terminal.Size, error) {
+	if render == nil {
+		return size, nil
+	}
+
+	if size.Height < 3 || size.Width < 2 {
+		return size, render.Reset(size.Height)
+	}
+
+	err := render.DrawFooter(size.Width, size.Height)
+	size.Height -= render.Rows()
+
+	return size, err
+}
+
+func pump(input io.Writer, abort chan<- struct{}) {
+	var (
+		buf       [4096]byte
+		interrupt time.Time
+	)
+
+	for {
+		n, err := os.Stdin.Read(buf[:])
+
+		for _, b := range buf[:n] {
+			if runtime.GOOS != "windows" || b != 3 {
+				interrupt = time.Time{}
+
+				continue
 			}
-			if next != remoteSize && session.Resize(next) == nil {
-				remoteSize = next
+
+			if now := time.Now(); now.Sub(interrupt) >= time.Second {
+				interrupt = now
+			} else {
+				close(abort)
+
+				return
 			}
-			size = current
+		}
+
+		if n > 0 {
+			if _, err := input.Write(buf[:n]); err != nil {
+				return
+			}
+		}
+
+		if err != nil {
+			return
 		}
 	}
 }
