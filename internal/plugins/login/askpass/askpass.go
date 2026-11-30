@@ -19,11 +19,11 @@ import (
 	"golang.org/x/term"
 )
 
-const askpassEnv = "SSHW_INTERNAL_ASKPASS"
+const endpointEnv = "SSHW_INTERNAL_ASKPASS"
 
-type askpassRequest struct {
-	Token  string
-	Prompt string
+type request struct {
+	Token  string `json:"Token"`
+	Prompt string `json:"Prompt"`
 }
 
 func Configure(cmd *exec.Cmd, quiet bool, respond func(string) ([]byte, error)) (func(), error) {
@@ -31,112 +31,144 @@ func Configure(cmd *exec.Cmd, quiet bool, respond func(string) ([]byte, error)) 
 	if err != nil {
 		return nil, err
 	}
-	token := rand.Text() + rand.Text()
+
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		return nil, err
 	}
+
+	token := rand.Text() + rand.Text()
 	cmd.Args = slices.Insert(cmd.Args, 1, "-oKbdInteractiveAuthentication=no")
 	cmd.Env = append(cmd.Environ(), "SSH_ASKPASS="+executable, "SSH_ASKPASS_REQUIRE=force",
-		askpassEnv+"="+listener.Addr().String()+";"+token)
+		endpointEnv+"="+listener.Addr().String()+";"+token)
+
 	go func() {
 		for {
 			conn, err := listener.Accept()
 			if err != nil {
 				return
 			}
-			answer(conn, token, quiet, respond)
+
+			if err := answer(conn, token, respond); err != nil && !quiet {
+				_ = caelum.Warn("SSH authentication failed", caelum.Err(err))
+			}
 		}
 	}()
+
 	return func() { _ = listener.Close() }, nil
 }
 
 func Handle(args []string) (bool, error) {
-	endpoint := os.Getenv(askpassEnv)
+	endpoint := os.Getenv(endpointEnv)
 	if endpoint == "" {
 		return false, nil
 	}
+
 	address, token, ok := strings.Cut(endpoint, ";")
 	if !ok || len(args) != 1 || os.Getenv("SSH_ASKPASS_PROMPT") == "confirm" {
 		return true, errors.New("unhandled SSH authentication prompt")
 	}
-	host, _, err := net.SplitHostPort(address)
-	if err != nil || host != "127.0.0.1" {
+
+	if host, _, err := net.SplitHostPort(address); err != nil || host != "127.0.0.1" {
 		return true, errors.New("invalid authentication endpoint")
 	}
+
 	secret, err := requestSecret(address, token, args[0])
+	if err == nil && secret == nil {
+		secret, err = promptConsole(args[0])
+	}
+
 	if err != nil {
 		return true, err
 	}
-	if secret == nil {
-		if secret, err = promptConsole(args[0]); err != nil {
-			return true, err
-		}
-	}
+
 	defer clear(secret)
+
 	if _, err := os.Stdout.Write(secret); err != nil {
 		return true, err
 	}
+
 	_, err = fmt.Fprintln(os.Stdout)
+
 	return true, err
 }
 
-func answer(conn net.Conn, token string, quiet bool, respond func(string) ([]byte, error)) {
-	defer conn.Close()
+func answer(conn net.Conn, token string, respond func(string) ([]byte, error)) error {
+	defer func() { _ = conn.Close() }()
+
 	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
-	var request askpassRequest
-	if json.NewDecoder(io.LimitReader(conn, 8192)).Decode(&request) != nil ||
-		subtle.ConstantTimeCompare([]byte(request.Token), []byte(token)) != 1 {
-		return
+
+	var req request
+	if json.NewDecoder(io.LimitReader(conn, 8192)).Decode(&req) != nil ||
+		subtle.ConstantTimeCompare([]byte(req.Token), []byte(token)) != 1 {
+		return nil
 	}
-	secret, err := respond(request.Prompt)
+
+	secret, err := respond(req.Prompt)
 	defer clear(secret)
+
 	if err != nil {
-		if !quiet {
-			caelum.Warn("SSH authentication failed", caelum.Err(err))
-		}
-		return
+		return err
 	}
-	_ = json.NewEncoder(conn).Encode(secret)
+
+	return json.NewEncoder(conn).Encode(secret)
 }
 
 func requestSecret(address, token, prompt string) ([]byte, error) {
-	conn, err := net.DialTimeout("tcp4", address, 2*time.Second)
+	conn, err := net.DialTimeout("tcp4", address, 2*time.Second) //nolint:gosec // G704: Handle only accepts a loopback endpoint.
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close()
+
+	defer func() { _ = conn.Close() }()
+
 	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
-	if err := json.NewEncoder(conn).Encode(askpassRequest{token, prompt}); err != nil {
+
+	if err := json.NewEncoder(conn).Encode(request{token, prompt}); err != nil {
 		return nil, err
 	}
+
 	var secret []byte
 	if err := json.NewDecoder(io.LimitReader(conn, 1<<20)).Decode(&secret); err != nil {
 		return nil, err
 	}
+
 	return secret, nil
 }
 
 func promptConsole(prompt string) ([]byte, error) {
-	input, output, err := openConsole()
+	input, err := os.Open(consoleInput)
 	if err != nil {
 		return nil, err
 	}
-	defer input.Close()
-	defer output.Close()
+
+	defer func() { _ = input.Close() }()
+
+	output, err := os.OpenFile(consoleOutput, os.O_WRONLY, 0)
+	if err != nil {
+		return nil, err
+	}
+
+	defer func() { _ = output.Close() }()
+
 	if _, err := fmt.Fprint(output, strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) {
 			return -1
 		}
+
 		return r
 	}, prompt), " "); err != nil {
 		return nil, err
 	}
+
 	secret, err := term.ReadPassword(int(input.Fd()))
 	_, _ = fmt.Fprintln(output)
+
 	if err != nil {
 		clear(secret)
+
 		return nil, err
 	}
+
 	return secret, nil
 }
