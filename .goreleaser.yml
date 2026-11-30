@@ -40,6 +40,9 @@ scoops:
   - description: OpenSSH wrapper and SSH client configuration transformer
     homepage: https://github.com/Sn0wo2/sshw
     license: Apache-2.0
+    commit_author:
+      name: github-actions[bot]
+      email: 41898282+github-actions[bot]@users.noreply.github.com
     skip_upload: '{{ if index .Env "SCOOP_TOKEN" }}auto{{ else }}true{{ end }}'
     repository:
       owner: Sn0wo2
