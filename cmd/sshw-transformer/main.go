@@ -3,33 +3,35 @@ package main
 import (
 	"flag"
 	"fmt"
-	"io"
 	"os"
 	"strings"
 
-	"github.com/Sn0wo2/sshw/cmd/sshw-transformer/transformer"
+	"github.com/Sn0wo2/sshw/internal/transformer"
 )
 
 func main() {
 	flag.Usage = func() {
-		fmt.Fprintf(flag.CommandLine.Output(), `Usage: sshw-transformer FROM TO [FILE]
-Read FILE or stdin, and write the converted connection list to stdout.
+		_, _ = fmt.Fprintf(flag.CommandLine.Output(), `Usage: sshw-transformer FROM TO [FILE]
+Read from FILE or standard input and write the converted connections to standard output.
 Formats: %s
-Termius output uses OpenSSH format. OpenSSH options must be inside static Host
-blocks; options before the first Host, Include and Match are rejected.
-Dedicated credential fields are omitted, but retained
-directives such as SetEnv can contain secrets. Review output before sharing.
-For Tabby, adjust home-relative identity paths on the destination before use.
+Termius output uses OpenSSH format. Put OpenSSH options inside Host blocks.
+Global options and the Include and Match directives are not supported.
+Dedicated credential fields are omitted, but directives such as SetEnv may still
+contain secrets. Review the output before sharing it.
+For Tabby, adjust identity paths relative to the destination user's home directory.
 `, strings.Join(transformer.Formats(), ", "))
 	}
 	flag.Parse()
+
 	args := flag.Args()
 	if len(args) < 2 || len(args) > 3 {
 		flag.Usage()
 		os.Exit(2)
 	}
+
 	if err := convert(args); err != nil {
-		fmt.Fprintln(os.Stderr, "sshw-transformer:", err)
+		_, _ = fmt.Fprintln(os.Stderr, "sshw-transformer:", err)
+
 		os.Exit(1)
 	}
 }
@@ -39,23 +41,28 @@ func convert(args []string) error {
 	if err != nil {
 		return err
 	}
+
 	destination, err := transformer.Lookup(args[1])
 	if err != nil {
 		return err
 	}
-	var input io.Reader = os.Stdin
+
+	input := os.Stdin
 	if len(args) == 3 && args[2] != "-" {
-		file, err := os.Open(args[2])
+		input, err = os.Open(args[2])
 		if err != nil {
 			return err
 		}
-		defer file.Close()
-		input = file
+
+		defer func() { _ = input.Close() }()
 	}
+
 	output, err := transformer.Convert(source, destination, input)
 	if err != nil {
 		return err
 	}
+
 	_, err = os.Stdout.Write(output)
+
 	return err
 }
