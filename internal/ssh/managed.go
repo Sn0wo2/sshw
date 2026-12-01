@@ -147,15 +147,15 @@ func (s *Managed) exec(ctx context.Context, command string, options ...string) (
 		return nil, ctx.Err()
 	}
 
-	return response.Bytes(), err
+	return response.buf.Bytes(), err
 }
 
-type limitedBuffer struct{ bytes.Buffer }
+type limitedBuffer struct{ buf bytes.Buffer }
 
 func (b *limitedBuffer) Write(p []byte) (int, error) {
-	if len(p) > 1<<20-b.Len() {
+	if len(p) > 1<<20-b.buf.Len() {
 		return 0, errors.New("SSH exec output exceeds 1 MiB")
 	}
 
-	return b.Buffer.Write(p)
+	return b.buf.Write(p)
 }
