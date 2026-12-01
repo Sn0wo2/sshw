@@ -38,7 +38,6 @@ func main() {
 	cfg.DisableCaller = true
 	cfg.Stacktrace = []caelum.Level{}
 	cfg.Writers[0].Compact = &formatter
-	cfg.Writers[0].Stacktrace = []caelum.Level{}
 
 	if _, err := caelum.Init(cfg); err != nil {
 		panic(err)

@@ -1,7 +1,6 @@
 package transformer
 
 import (
-	"bytes"
 	"cmp"
 	"crypto/sha256"
 	"fmt"
@@ -11,7 +10,7 @@ import (
 	"strings"
 	"unicode"
 
-	"go.yaml.in/yaml/v3"
+	"go.yaml.in/yaml/v4"
 )
 
 type tabbyFormat struct{}
@@ -44,8 +43,13 @@ func (tabbyFormat) Parse(input io.Reader) ([]Target, error) {
 		}
 	}
 
+	loader, err := yaml.NewLoader(input)
+	if err != nil {
+		return nil, err
+	}
+
 	var root yaml.Node
-	if err := yaml.NewDecoder(input).Decode(&root); err != nil {
+	if err := loader.Load(&root); err != nil {
 		return nil, err
 	}
 
@@ -275,20 +279,7 @@ func (tabbyFormat) Marshal(targets []Target) ([]byte, error) {
 		document.Profiles = append(document.Profiles, item)
 	}
 
-	var buffer bytes.Buffer
-
-	encoder := yaml.NewEncoder(&buffer)
-	encoder.SetIndent(2)
-
-	if err := encoder.Encode(document); err != nil {
-		return nil, err
-	}
-
-	if err := encoder.Close(); err != nil {
-		return nil, err
-	}
-
-	return buffer.Bytes(), nil
+	return yaml.Dump(document, yaml.WithV3Defaults(), yaml.WithIndent(2), yaml.WithLineWidth(-1))
 }
 
 func (options tabbyOptions) target(name, host, command string) (map[string][]string, error) {
