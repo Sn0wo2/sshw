@@ -103,7 +103,6 @@ func (openSSHFormat) Marshal(targets []Target) ([]byte, error) {
 
 		return len(order)
 	}
-	quote := strings.NewReplacer(`\`, `\\`, `"`, `\"`)
 
 	var output bytes.Buffer
 
@@ -127,8 +126,8 @@ func (openSSHFormat) Marshal(targets []Target) ([]byte, error) {
 					}
 
 					keyword = key
-				} else if key != "proxycommand" && (strings.ContainsAny(value, " \t\"'#") || strings.Contains(value, `\\`) || value == "") {
-					value = `"` + quote.Replace(value) + `"`
+				} else if key != "proxycommand" {
+					value = sshQuote(value)
 				}
 
 				output.WriteString("  " + keyword + " " + value + "\n")
@@ -245,6 +244,14 @@ func sshTokens(args string) ([]string, int, error) {
 	}
 
 	return tokens, end, nil
+}
+
+func sshQuote(value string) string {
+	if value != "" && !strings.ContainsAny(value, " \t\"'#") && !strings.Contains(value, `\\`) {
+		return value
+	}
+
+	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(value) + `"`
 }
 
 func validSSHOption(key string) bool {

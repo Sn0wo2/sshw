@@ -17,13 +17,12 @@ import (
 type tabbyFormat struct{}
 
 type tabbyOptions struct {
-	Host, Port     string
-	User           *string
-	PrivateKeys    []string `yaml:"privateKeys"`
-	JumpHost       string   `yaml:"jumpHost"`
-	ProxyCommand   string   `yaml:"proxyCommand"`
-	SOCKSProxyHost string   `yaml:"socksProxyHost"`
-	HTTPProxyHost  string   `yaml:"httpProxyHost"`
+	Host, Port, User string
+	PrivateKeys      []string `yaml:"privateKeys"`
+	JumpHost         string   `yaml:"jumpHost"`
+	ProxyCommand     string   `yaml:"proxyCommand"`
+	SOCKSProxyHost   string   `yaml:"socksProxyHost"`
+	HTTPProxyHost    string   `yaml:"httpProxyHost"`
 }
 
 func (tabbyFormat) Parse(input io.Reader) ([]Target, error) {
@@ -294,8 +293,8 @@ func (tabbyFormat) Marshal(targets []Target) ([]byte, error) {
 
 func (options tabbyOptions) target(name, host, command string) (map[string][]string, error) {
 	target := map[string][]string{"hostname": {host}}
-	if options.User != nil {
-		target["user"] = []string{*options.User}
+	if options.User != "" {
+		target["user"] = []string{options.User}
 	}
 
 	if port := strings.TrimSpace(options.Port); port != "" && port != "0" {

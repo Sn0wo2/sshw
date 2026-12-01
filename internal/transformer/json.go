@@ -135,6 +135,15 @@ func parseJSONTargets(input io.Reader, wrappers []string, source string) ([]Targ
 					return nil, fmt.Errorf("electerm record %d: connectionHoppings is not supported", i+1)
 				}
 			}
+
+			proxy := record["proxy"]
+			if legacy, ok := proxy.(map[string]any); ok {
+				proxy = legacy["proxyIp"]
+			}
+
+			if proxy != nil && proxy != "" {
+				return nil, fmt.Errorf("electerm record %d: proxy is not supported", i+1)
+			}
 		case "finalshell":
 			//nolint:misspell // FinalShell spells the field this way.
 			if kind, ok := record["conection_type"]; ok && kind != float64(100) && kind != "100" {

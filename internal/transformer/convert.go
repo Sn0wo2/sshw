@@ -16,9 +16,16 @@ func Convert(source, destination Provider, input io.Reader) ([]byte, error) {
 	}
 
 	_, sourceHasBlocks := source.(openSSHFormat)
-	if _, destinationHasBlocks := destination.(openSSHFormat); sourceHasBlocks && !destinationHasBlocks {
+	_, destinationHasBlocks := destination.(openSSHFormat)
+
+	switch {
+	case sourceHasBlocks && !destinationHasBlocks:
 		if targets, err = resolveHosts(targets); err != nil {
 			return nil, err
+		}
+	case destinationHasBlocks && !sourceHasBlocks:
+		for i := range targets {
+			targets[i].Name = sshQuote(targets[i].Name)
 		}
 	}
 
