@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -43,15 +44,25 @@ func Configure(cmd *exec.Cmd, quiet bool, respond func(string) ([]byte, error)) 
 		endpointEnv+"="+listener.Addr().String()+";"+token)
 
 	go func() {
+		var serial sync.Mutex
+
+		slots := make(chan struct{}, 8)
+
 		for {
 			conn, err := listener.Accept()
 			if err != nil {
 				return
 			}
 
-			if err := answer(conn, token, respond); err != nil && !quiet {
-				_ = caelum.Warn("SSH authentication failed", caelum.Err(err))
-			}
+			slots <- struct{}{}
+
+			go func() {
+				defer func() { <-slots }()
+
+				if err := answer(conn, token, &serial, respond); err != nil && !quiet {
+					_ = caelum.Warn("SSH authentication failed", caelum.Err(err))
+				}
+			}()
 		}
 	}()
 
@@ -93,10 +104,10 @@ func Handle(args []string) (bool, error) {
 	return true, err
 }
 
-func answer(conn net.Conn, token string, respond func(string) ([]byte, error)) error {
+func answer(conn net.Conn, token string, serial *sync.Mutex, respond func(string) ([]byte, error)) error {
 	defer func() { _ = conn.Close() }()
 
-	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
 
 	var req request
 	if json.NewDecoder(io.LimitReader(conn, 8192)).Decode(&req) != nil ||
@@ -104,12 +115,17 @@ func answer(conn net.Conn, token string, respond func(string) ([]byte, error)) e
 		return nil
 	}
 
+	serial.Lock()
 	secret, err := respond(req.Prompt)
+	serial.Unlock()
+
 	defer clear(secret)
 
 	if err != nil {
 		return err
 	}
+
+	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
 
 	return json.NewEncoder(conn).Encode(secret)
 }

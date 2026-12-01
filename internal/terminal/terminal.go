@@ -91,17 +91,6 @@ func Start(cmd *exec.Cmd, size Size) (*Terminal, error) {
 	return t, nil
 }
 
-func (t *Terminal) Wait() (int, error) {
-	code, err := utils.ExitCode(t.process.Wait())
-
-	t.mu.Lock()
-	t.exited = true
-	t.mu.Unlock()
-	release(t.pty)
-
-	return code, err
-}
-
 func (t *Terminal) Stop() error {
 	if err := t.process.Process.Kill(); !errors.Is(err, syscall.EINVAL) {
 		return err
@@ -165,12 +154,20 @@ func (t *Terminal) Drain(consume func([]byte) error) (int, error) {
 		}
 	}()
 
-	code, err := t.Wait()
+	code, err := utils.ExitCode(t.process.Wait())
+
+	t.mu.Lock()
+	t.exited = true
+	t.mu.Unlock()
+
+	go release(t.pty)
 
 	select {
 	case readErr := <-done:
 		return code, errors.Join(err, readErr)
 	case <-time.After(2 * time.Second):
+		_ = t.Close()
+
 		return code, errors.Join(err, errors.New("timed out draining PTY output"))
 	}
 }
