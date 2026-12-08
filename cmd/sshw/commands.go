@@ -39,9 +39,18 @@ Connect:
   sshw user@host                  Open a shell and print its Session ID.
   sshw -p 2222 user@host uptime   Pass options and a command to OpenSSH.
   sshw -G user@host               Show OpenSSH's effective configuration.
+  sshw scp [options] SRC... DST   Copy files through sshw (see sshw scp --help).
   Put sshw options first: --ssh-path PATH selects OpenSSH; --quiet (or a
   leading -q) quiets sshw. Set SSHBinPath in ~/.ssh/sshw/config.toml to keep
   the executable choice.
+
+Host trust:
+  OpenSSH controls host verification and connection sharing. For first use,
+  use StrictHostKeyChecking=ask and verify each displayed fingerprint
+  against a trusted source before accepting it. OpenSSH reads jump hosts'
+  options from their respective Host entries. Automatic ProxyJump passwords
+  require keyboard-interactive authentication to be disabled or excluded
+  by PreferredAuthentications for the destination and each jump host.
 
 Attach from the same OS account (replace ID with the printed Session ID):
   sshw list                       List live local sessions as JSON.

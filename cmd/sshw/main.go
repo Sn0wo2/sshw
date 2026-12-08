@@ -18,6 +18,7 @@ import (
 	"github.com/Sn0wo2/sshw/internal/plugins/login/askpass"
 	"github.com/Sn0wo2/sshw/internal/plugins/prompt"
 	"github.com/Sn0wo2/sshw/internal/plugins/renderer"
+	"github.com/Sn0wo2/sshw/internal/scp"
 	"github.com/Sn0wo2/sshw/internal/ssh"
 
 	"github.com/Sn0wo2/caelum"
@@ -58,10 +59,6 @@ func main() {
 }
 
 func run(args []string) (int, error) {
-	if handled, err := askpass.Handle(args); handled {
-		return 0, err
-	}
-
 	readConfig := sync.OnceValues(config.Load)
 	load := sync.OnceValues(func() (application, error) {
 		cfg, err := readConfig()
@@ -81,10 +78,28 @@ func run(args []string) (int, error) {
 		return application{config: cfg, plugins: plugins, auth: plugin.Authentication{Login: local, Prompt: remote}}, nil
 	})
 
+	loadAuth := func() (plugin.Authentication, config.Config, error) {
+		app, err := load()
+
+		return app.auth, app.config, err
+	}
+
+	if handled, err := askpass.Handle(args); handled {
+		return 0, err
+	}
+
+	program, err := scp.LoadProgram()
+	if err != nil {
+		return 1, err
+	}
+
 	quiet, override := false, ""
+	if program != nil {
+		quiet, override = program.Quiet, program.SSH
+	}
 
 options:
-	for ; len(args) > 0; args = args[1:] {
+	for ; program == nil && len(args) > 0; args = args[1:] {
 		switch {
 		case args[0] == "-q" || args[0] == "--quiet":
 			quiet = true
@@ -110,9 +125,47 @@ options:
 		}
 	}
 
+	sshPath := func(host string) (string, error) {
+		if override != "" {
+			return override, nil
+		}
+
+		cfg, err := readConfig()
+		if err != nil {
+			return "", err
+		}
+
+		path := cfg.SSHBinPath
+		if host != "" {
+			for _, entry := range cfg.Hosts {
+				if entry.SSHBinPath != "" && strings.EqualFold(entry.Host, host) {
+					path = entry.SSHBinPath
+
+					break
+				}
+			}
+		}
+
+		if path == "" {
+			return "", nil
+		}
+
+		return exec.LookPath(path)
+	}
+
 	dispatch := ""
 	if len(args) > 0 {
 		dispatch = args[0]
+	}
+
+	env := scp.Environment{SSHPath: sshPath, Quiet: quiet, Load: loadAuth}
+
+	if program != nil {
+		return program.Run(args, env)
+	}
+
+	if dispatch == "scp" {
+		return scp.Run(args[1:], env, override)
 	}
 
 	root := newRoot(load, quiet)
@@ -130,30 +183,13 @@ options:
 
 	sshArgs := ssh.Arguments(args)
 
-	executable := override
+	executable, err := sshPath(sshArgs.ExecutableDestination())
+	if err != nil {
+		return 1, err
+	}
+
 	if executable == "" {
-		cfg, err := readConfig()
-		if err != nil {
-			return 1, err
-		}
-
-		path := cfg.SSHBinPath
-		if host := sshArgs.ExecutableDestination(); host != "" {
-			for _, entry := range cfg.Hosts {
-				if entry.SSHBinPath != "" && strings.EqualFold(entry.Host, host) {
-					path = entry.SSHBinPath
-
-					break
-				}
-			}
-		}
-
 		executable = "ssh"
-		if path != "" {
-			if executable, err = exec.LookPath(path); err != nil {
-				return 1, err
-			}
-		}
 	}
 
 	if host, _ := sshArgs.Destination(); host == "" {
