@@ -21,7 +21,6 @@ type Managed struct {
 	pty         *terminal.Terminal
 	destination string
 	path        string
-	fresh       bool
 	lifetime    context.Context
 	code        int
 	err         error
@@ -30,7 +29,7 @@ type Managed struct {
 func (args Arguments) Start(executable string, size terminal.Size, stdout io.Writer, quiet bool, auth plugin.Authentication, cfg config.Config) (*Managed, error) {
 	cmd := exec.Command(executable, "-tt", "-e", "none", "--", args[0]) //nolint:gosec // G204: runs the selected OpenSSH client.
 
-	rules, cleanup, err := args.configure(cmd, quiet, auth, cfg)
+	rules, cleanup, err := Configure(context.Background(), cmd, quiet, auth, cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -46,7 +45,7 @@ func (args Arguments) Start(executable string, size terminal.Size, stdout io.Wri
 	lifetime, cancel := context.WithCancel(context.Background())
 	s := &Managed{
 		input: input, stdout: broadcast{subs: make(map[*Subscription]struct{})}, pty: t,
-		destination: args[0], path: cmd.Path, fresh: rules.RequiresFreshConnection(), lifetime: lifetime,
+		destination: args[0], path: cmd.Path, lifetime: lifetime,
 	}
 
 	go func() {
@@ -95,10 +94,6 @@ func (s *Managed) Exec(ctx context.Context, command string) ([]byte, error) {
 }
 
 func (s *Managed) SharedExec(ctx context.Context) (string, func(context.Context, string) ([]byte, error), error) {
-	if s.fresh {
-		return "", s.Exec, nil
-	}
-
 	cmd := exec.CommandContext(ctx, s.path, "-G", "--", s.destination) //nolint:gosec // G204: queries the selected OpenSSH client.
 	cmd.WaitDelay = time.Second
 
@@ -124,16 +119,12 @@ func (s *Managed) exec(ctx context.Context, command string, options ...string) (
 		return nil, os.ErrProcessDone
 	}
 
-	if s.fresh {
-		options = append(options, "-o", "ControlPath=none")
-	}
-
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	defer context.AfterFunc(s.lifetime, cancel)()
 
 	cmd := exec.CommandContext(ctx, s.path, append(options, //nolint:gosec // G204: runs plugin commands through the selected OpenSSH client.
-		"-T", "-n", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ControlMaster=no",
+		"-T", "-n", "-o", "BatchMode=yes", "-o", "ControlMaster=no",
 		"-o", "ClearAllForwardings=yes", "-o", "PermitLocalCommand=no", "-o", "RemoteCommand=none",
 		"--", s.destination, command)...)
 	cmd.WaitDelay = time.Second

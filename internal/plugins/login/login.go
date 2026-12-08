@@ -1,10 +1,13 @@
 package login
 
 import (
+	"fmt"
 	"os/exec"
+	"strings"
 
 	"github.com/Sn0wo2/sshw/internal/plugin"
 	"github.com/Sn0wo2/sshw/internal/plugins/login/askpass"
+	"github.com/Sn0wo2/sshw/internal/utils"
 )
 
 type login struct{}
@@ -24,7 +27,8 @@ func (login) Configure(cmd *exec.Cmd, quiet bool, rules []plugin.CredentialRule,
 	return askpass.Configure(cmd, quiet, func(prompt string) ([]byte, error) {
 		for i := range rules {
 			rule := &rules[i]
-			if !rule.Manual && !rule.Active() || !rule.Pattern.MatchString(prompt) {
+			if rule.LoginPrompt != "" && strings.TrimSpace(prompt) != rule.LoginPrompt ||
+				!rule.Manual && !rule.Active() || !rule.Pattern.MatchString(prompt) {
 				continue
 			}
 
@@ -32,14 +36,22 @@ func (login) Configure(cmd *exec.Cmd, quiet bool, rules []plugin.CredentialRule,
 				return nil, nil
 			}
 
-			rule.Remaining--
-
 			secret, err := get(rule.Name)
-			if err == nil && len(secret) == 0 {
-				return nil, nil
+			if err != nil {
+				clear(secret)
+
+				return nil, fmt.Errorf("credential %q: %w", rule.Name, err)
 			}
 
-			return secret, err
+			if !utils.SingleLine(secret) {
+				clear(secret)
+
+				return nil, fmt.Errorf("credential %q must be a nonempty single line", rule.Name)
+			}
+
+			rule.Remaining--
+
+			return secret, nil
 		}
 
 		return nil, nil

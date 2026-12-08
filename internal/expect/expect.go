@@ -3,7 +3,6 @@ package expect
 import (
 	"fmt"
 	"os/exec"
-	"slices"
 
 	"github.com/Sn0wo2/sshw/internal/config"
 	"github.com/Sn0wo2/sshw/internal/credential"
@@ -18,7 +17,7 @@ type Expect struct {
 	prompt    plugin.PromptSession
 	store     credential.Store
 	quiet     bool
-	fresh     bool
+	hasSecret bool
 	autoLogin bool
 }
 
@@ -50,7 +49,7 @@ func Load(host string, quiet bool, auth plugin.Authentication, cfg config.Config
 				e.kinds = append(e.kinds, "login:manual")
 			} else {
 				e.kinds = append(e.kinds, "login:auto")
-				e.fresh, e.autoLogin = true, true
+				e.hasSecret, e.autoLogin = true, true
 			}
 		}
 	}
@@ -68,7 +67,7 @@ func Load(host string, quiet bool, auth plugin.Authentication, cfg config.Config
 				e.kinds = append(e.kinds, "prompt:auto")
 			}
 
-			e.fresh = e.fresh || rule.Name != ""
+			e.hasSecret = e.hasSecret || rule.Name != ""
 		}
 
 		if len(rules) != 0 {
@@ -81,13 +80,28 @@ func Load(host string, quiet bool, auth plugin.Authentication, cfg config.Config
 
 func (e *Expect) HasRemoteRules() bool { return e.prompt != nil }
 
-func (e *Expect) RequiresFreshConnection() bool { return e.fresh }
+func (e *Expect) DisableLogin() {
+	e.local, e.autoLogin = nil, false
+}
 
-func (e *Expect) ConfigureAskpass(cmd *exec.Cmd) (func(), error) {
-	if e.fresh {
-		cmd.Args = slices.Concat(cmd.Args[:1], []string{"-o", "StrictHostKeyChecking=yes", "-o", "ControlPath=none"}, cmd.Args[1:])
+func (e *Expect) CollectLogin(prompt string, scoped *Expect) {
+	if e == scoped {
+		for i := range e.local {
+			e.local[i].LoginPrompt = prompt
+		}
+
+		return
 	}
 
+	for _, rule := range scoped.local {
+		rule.LoginPrompt = prompt
+		e.local = append(e.local, rule)
+	}
+
+	e.autoLogin = e.autoLogin || scoped.autoLogin
+}
+
+func (e *Expect) ConfigureAskpass(cmd *exec.Cmd) (func(), error) {
 	if !e.autoLogin {
 		return func() {}, nil
 	}
@@ -97,8 +111,8 @@ func (e *Expect) ConfigureAskpass(cmd *exec.Cmd) (func(), error) {
 
 func (e *Expect) Explain() Explanation {
 	result := Explanation{Hostname: e.host, Rules: append([]string{}, e.kinds...)}
-	if e.fresh {
-		result.HostKeyPolicy = "strict"
+	if e.hasSecret {
+		result.HostKeyPolicy = "openssh"
 
 		result.CredentialSource = "keyring"
 		if len(e.store) > 0 {

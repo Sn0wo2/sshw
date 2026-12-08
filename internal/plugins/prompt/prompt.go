@@ -95,9 +95,7 @@ func (s *session) Feed(p []byte, send func([]byte) error, hint func(string) bool
 
 		switch {
 		case !rule.Manual:
-			rule.Remaining--
-
-			if s.submit(rule.Name, send) && hint != nil && rule.Hint != "" {
+			if s.submit(rule, send) && hint != nil && rule.Hint != "" {
 				hint(rule.Hint)
 			}
 		case len(s.buffer) == 0 && hint != nil && (rule.Hint == "" || hint(rule.Hint)) && rule.Name != "" && len(rule.Triggers) != 0:
@@ -122,8 +120,7 @@ func (s *session) Input(p []byte, send func([]byte) error) error {
 	s.pending = nil
 
 	if pending != nil && pending.Active() && slices.Contains(pending.Triggers, string(p)) {
-		pending.Remaining--
-		s.submit(pending.Name, send)
+		s.submit(pending, send)
 
 		return nil
 	}
@@ -131,11 +128,13 @@ func (s *session) Input(p []byte, send func([]byte) error) error {
 	return send(p)
 }
 
-func (s *session) submit(name string, send func([]byte) error) bool {
-	secret, err := s.get(name)
+func (s *session) submit(rule *plugin.CredentialRule, send func([]byte) error) bool {
+	secret, err := s.get(rule.Name)
 	defer clear(secret)
 
 	if err == nil && utils.SingleLine(secret) {
+		rule.Remaining--
+
 		line := slices.Concat(secret, []byte{'\r'})
 		defer clear(line)
 

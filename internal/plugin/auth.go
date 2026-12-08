@@ -31,13 +31,14 @@ type PromptSession interface {
 }
 
 type CredentialRule struct {
-	Pattern   *regexp.Regexp
-	Name      string
-	Remaining int
-	Expires   time.Time
-	Manual    bool
-	Hint      string
-	Triggers  []string
+	Pattern     *regexp.Regexp
+	LoginPrompt string
+	Name        string
+	Remaining   int
+	Expires     time.Time
+	Manual      bool
+	Hint        string
+	Triggers    []string
 }
 
 func (r CredentialRule) Active() bool {

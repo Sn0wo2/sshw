@@ -1,6 +1,7 @@
 package ssh
 
 import (
+	"context"
 	"errors"
 	"net/url"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"github.com/Sn0wo2/sshw/internal/plugin"
 	"github.com/Sn0wo2/sshw/internal/utils"
 
+	"github.com/Sn0wo2/caelum"
 	"golang.org/x/term"
 )
 
@@ -21,7 +23,7 @@ type Arguments []string
 func (args Arguments) Run(executable string, quiet bool, auth plugin.Authentication, cfg config.Config) (int, error) {
 	cmd := exec.Command(executable, args...) //nolint:gosec // G204: runs the selected OpenSSH client.
 
-	rules, stop, err := args.configure(cmd, quiet, auth, cfg)
+	rules, stop, err := Configure(context.Background(), cmd, quiet, auth, cfg)
 	if err != nil {
 		return 1, err
 	}
@@ -30,7 +32,7 @@ func (args Arguments) Run(executable string, quiet bool, auth plugin.Authenticat
 
 	switch {
 	case !rules.HasRemoteRules():
-		return runNative(cmd)
+		return RunNative(cmd)
 	case term.IsTerminal(int(os.Stdin.Fd())):
 		return runTerminal(cmd, rules)
 	default:
@@ -39,7 +41,7 @@ func (args Arguments) Run(executable string, quiet bool, auth plugin.Authenticat
 }
 
 func (args Arguments) Native(executable string) (int, error) {
-	return runNative(exec.Command(executable, args...)) //nolint:gosec // G204: runs the selected OpenSSH client.
+	return RunNative(exec.Command(executable, args...)) //nolint:gosec // G204: runs the selected OpenSSH client.
 }
 
 func (args Arguments) Destination() (string, int) {
@@ -101,12 +103,62 @@ func (args Arguments) destination(skipNative bool) (string, int) {
 	return "", len(args)
 }
 
-func (args Arguments) configure(cmd *exec.Cmd, quiet bool, auth plugin.Authentication, cfg config.Config) (*expect.Expect, func(), error) {
+func Configure(ctx context.Context, cmd *exec.Cmd, quiet bool, auth plugin.Authentication, cfg config.Config) (*expect.Expect, func(), error) {
+	args := Arguments(cmd.Args[1:])
 	host, _ := args.Destination()
 
 	rules, err := expect.Load(host, quiet, auth, cfg)
 	if err != nil {
 		return nil, nil, err
+	}
+
+	if host != "" && auth.Login != nil && hasLoginSettings(cfg) {
+		endpoints, err := loginEndpoints(ctx, cmd, args, host)
+		if err != nil {
+			if !quiet {
+				_ = caelum.Warn("Automatic login skipped: could not resolve OpenSSH configuration", caelum.Err(err))
+			}
+
+			return rules, func() {}, nil
+		}
+
+		if len(endpoints) > 1 {
+			counts := make(map[string]int, len(endpoints))
+			unsafe := false
+
+			for _, endpoint := range endpoints {
+				counts[endpoint.passwordPrompt]++
+				unsafe = unsafe || endpoint.keyboardInteractive
+			}
+
+			if unsafe {
+				if !quiet {
+					_ = caelum.Warn("ProxyJump automatic login skipped: keyboard-interactive prompts cannot be attributed to a host")
+				}
+
+				return rules, func() {}, nil
+			}
+
+			for i, endpoint := range endpoints {
+				if endpoint.passwordPrompt == "" || counts[endpoint.passwordPrompt] != 1 {
+					if i == 0 {
+						rules.DisableLogin()
+					}
+
+					continue
+				}
+
+				scoped := rules
+				if i != 0 {
+					scoped, err = expect.Load(endpoint.host, quiet, plugin.Authentication{Login: auth.Login}, cfg)
+					if err != nil {
+						return nil, nil, err
+					}
+				}
+
+				rules.CollectLogin(endpoint.passwordPrompt, scoped)
+			}
+		}
 	}
 
 	stop, err := rules.ConfigureAskpass(cmd)
@@ -117,7 +169,21 @@ func (args Arguments) configure(cmd *exec.Cmd, quiet bool, auth plugin.Authentic
 	return rules, stop, nil
 }
 
-func runNative(cmd *exec.Cmd) (int, error) {
+func hasLoginSettings(cfg config.Config) bool {
+	if len(cfg.Plugins["login"]) != 0 {
+		return true
+	}
+
+	for _, host := range cfg.Hosts {
+		if len(host.Plugins["login"]) != 0 {
+			return true
+		}
+	}
+
+	return false
+}
+
+func RunNative(cmd *exec.Cmd) (int, error) {
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	if runtime.GOOS != "windows" {
 		return utils.ExitCode(cmd.Run())

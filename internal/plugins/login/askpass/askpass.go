@@ -10,7 +10,6 @@ import (
 	"net"
 	"os"
 	"os/exec"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -27,6 +26,11 @@ type request struct {
 	Prompt string `json:"Prompt"`
 }
 
+type response struct {
+	Value []byte  `json:"Value,omitempty"`
+	Error *string `json:"Error,omitempty"`
+}
+
 func Configure(cmd *exec.Cmd, quiet bool, respond func(string) ([]byte, error)) (func(), error) {
 	executable, err := os.Executable()
 	if err != nil {
@@ -39,7 +43,6 @@ func Configure(cmd *exec.Cmd, quiet bool, respond func(string) ([]byte, error)) 
 	}
 
 	token := rand.Text() + rand.Text()
-	cmd.Args = slices.Insert(cmd.Args, 1, "-oKbdInteractiveAuthentication=no")
 	cmd.Env = append(cmd.Environ(), "SSH_ASKPASS="+executable, "SSH_ASKPASS_REQUIRE=force",
 		endpointEnv+"="+listener.Addr().String()+";"+token)
 
@@ -76,7 +79,7 @@ func Handle(args []string) (bool, error) {
 	}
 
 	address, token, ok := strings.Cut(endpoint, ";")
-	if !ok || len(args) != 1 || os.Getenv("SSH_ASKPASS_PROMPT") == "confirm" {
+	if !ok || len(args) != 1 {
 		return true, errors.New("unhandled SSH authentication prompt")
 	}
 
@@ -84,9 +87,27 @@ func Handle(args []string) (bool, error) {
 		return true, errors.New("invalid authentication endpoint")
 	}
 
-	secret, err := requestSecret(address, token, args[0])
-	if err == nil && secret == nil {
-		secret, err = promptConsole(args[0])
+	var (
+		secret []byte
+		err    error
+	)
+
+	switch {
+	case os.Getenv("SSH_ASKPASS_PROMPT") == "confirm":
+		secret, err = Console(args[0])
+		if err == nil && string(secret) != "yes" {
+			clear(secret)
+
+			return true, errors.New("SSH confirmation declined")
+		}
+	case strings.HasPrefix(args[0], "The authenticity of host ") &&
+		strings.Contains(args[0], "Are you sure you want to continue connecting"):
+		secret, err = Console(args[0])
+	default:
+		secret, err = requestSecret(address, token, args[0])
+		if err == nil && secret == nil {
+			secret, err = Console(args[0])
+		}
 	}
 
 	if err != nil {
@@ -121,13 +142,16 @@ func answer(conn net.Conn, token string, serial *sync.Mutex, respond func(string
 
 	defer clear(secret)
 
+	reply := response{Value: secret}
+
 	if err != nil {
-		return err
+		message := err.Error()
+		reply = response{Error: &message}
 	}
 
 	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
 
-	return json.NewEncoder(conn).Encode(secret)
+	return json.NewEncoder(conn).Encode(reply)
 }
 
 func requestSecret(address, token, prompt string) ([]byte, error) {
@@ -144,23 +168,31 @@ func requestSecret(address, token, prompt string) ([]byte, error) {
 		return nil, err
 	}
 
-	var secret []byte
-	if err := json.NewDecoder(io.LimitReader(conn, 1<<20)).Decode(&secret); err != nil {
-		return nil, err
+	var reply response
+	if err := json.NewDecoder(io.LimitReader(conn, 1<<20)).Decode(&reply); err != nil {
+		clear(reply.Value)
+
+		return nil, fmt.Errorf("read SSH askpass response: %w", err)
 	}
 
-	return secret, nil
+	if reply.Error != nil {
+		clear(reply.Value)
+
+		return nil, errors.New(*reply.Error)
+	}
+
+	return reply.Value, nil
 }
 
-func promptConsole(prompt string) ([]byte, error) {
-	input, err := os.Open(consoleInput)
+func Console(prompt string) ([]byte, error) {
+	input, err := openConsoleInput()
 	if err != nil {
 		return nil, err
 	}
 
 	defer func() { _ = input.Close() }()
 
-	output, err := os.OpenFile(consoleOutput, os.O_WRONLY, 0)
+	output, err := openConsoleOutput()
 	if err != nil {
 		return nil, err
 	}
@@ -168,7 +200,7 @@ func promptConsole(prompt string) ([]byte, error) {
 	defer func() { _ = output.Close() }()
 
 	if _, err := fmt.Fprint(output, strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) {
+		if unicode.IsControl(r) && r != '\n' {
 			return -1
 		}
 
