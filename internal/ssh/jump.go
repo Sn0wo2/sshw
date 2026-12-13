@@ -18,6 +18,7 @@ type loginEndpoint struct {
 	keyboardInteractive  bool
 }
 
+//nolint:maintidx // ProxyJump resolution is inherently branch-heavy.
 func loginEndpoints(ctx context.Context, cmd *exec.Cmd, args Arguments, host string) ([]loginEndpoint, error) {
 	var (
 		configFile             string
