@@ -6,7 +6,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/Sn0wo2/sshw/internal/transformer"
+	"github.com/Sn0wo2/sshw/cmd/sshw-transformer/internal/transformer"
 )
 
 func main() {
@@ -29,40 +29,45 @@ For Tabby, adjust identity paths relative to the destination user's home directo
 		os.Exit(2)
 	}
 
-	if err := convert(args); err != nil {
+	source, err := transformer.Lookup(args[0])
+	if err != nil {
 		_, _ = fmt.Fprintln(os.Stderr, "sshw-transformer:", err)
 
 		os.Exit(1)
 	}
-}
-
-func convert(args []string) error {
-	source, err := transformer.Lookup(args[0])
-	if err != nil {
-		return err
-	}
 
 	destination, err := transformer.Lookup(args[1])
 	if err != nil {
-		return err
+		_, _ = fmt.Fprintln(os.Stderr, "sshw-transformer:", err)
+
+		os.Exit(1)
 	}
 
 	input := os.Stdin
 	if len(args) == 3 && args[2] != "-" {
 		input, err = os.Open(args[2])
 		if err != nil {
-			return err
-		}
+			_, _ = fmt.Fprintln(os.Stderr, "sshw-transformer:", err)
 
-		defer func() { _ = input.Close() }()
+			os.Exit(1)
+		}
 	}
 
 	output, err := transformer.Convert(source, destination, input)
+	if input != os.Stdin {
+		_ = input.Close()
+	}
+
 	if err != nil {
-		return err
+		_, _ = fmt.Fprintln(os.Stderr, "sshw-transformer:", err)
+
+		os.Exit(1)
 	}
 
 	_, err = os.Stdout.Write(output)
+	if err != nil {
+		_, _ = fmt.Fprintln(os.Stderr, "sshw-transformer:", err)
 
-	return err
+		os.Exit(1)
+	}
 }

@@ -23,6 +23,7 @@ type sitesFormat struct {
 	registryOutput       bool
 }
 
+//nolint:maintidx // single-use helpers are inlined into this entry point.
 func (f sitesFormat) Parse(input io.Reader) ([]Target, error) {
 	text, err := readText(input)
 	if err != nil {
@@ -118,7 +119,6 @@ func (f sitesFormat) Parse(input io.Reader) ([]Target, error) {
 	for _, entry := range sites {
 		host, user := entry.fields["hostname"], entry.fields["username"]
 		if at := strings.LastIndexByte(host, '@'); winscp && at >= 0 {
-			// WinSCP reads HostName after UserName and lets user@host override it.
 			user, host = host[:at], host[at+1:]
 		}
 
@@ -150,12 +150,59 @@ func (f sitesFormat) Parse(input io.Reader) ([]Target, error) {
 		}
 
 		if winscp {
-			jump, err := winSCPTunnel(entry.fields)
-			if err != nil {
-				return nil, fmt.Errorf("%s site %q: %w", f.source, entry.name, err)
+			if method := entry.fields["proxymethod"]; method != "" && method != "0" && !strings.EqualFold(method, "none") {
+				return nil, fmt.Errorf("%s site %q: unsupported ProxyMethod %q", f.source, entry.name, method)
 			}
 
-			if jump != "" {
+			var tunnel bool
+
+			switch enabled := strings.ToLower(entry.fields["tunnel"]); enabled {
+			case "", "0", "false", "off":
+			case "true", "on":
+				tunnel = true
+			default:
+				number, err := strconv.ParseInt(enabled, 10, 32)
+				if err != nil {
+					return nil, fmt.Errorf("%s site %q: invalid Tunnel setting", f.source, entry.name)
+				}
+
+				tunnel = number != 0
+			}
+
+			if tunnel {
+				for _, key := range slices.Sorted(maps.Keys(entry.fields)) {
+					switch value := entry.fields[key]; key {
+					case "tunnel", "tunnelhostname", "tunnelusername", "tunnelportnumber", "proxymethod":
+					case "tunnellocalportnumber":
+						if value != "" && value != "0" {
+							return nil, fmt.Errorf("%s site %q: unsupported tunnel setting %s", f.source, entry.name, key)
+						}
+					default:
+						if strings.HasPrefix(key, "tunnel") && value != "" {
+							return nil, fmt.Errorf("%s site %q: unsupported tunnel setting %s", f.source, entry.name, key)
+						}
+					}
+				}
+
+				host, user := entry.fields["tunnelhostname"], entry.fields["tunnelusername"]
+				if at := strings.LastIndexByte(host, '@'); at >= 0 {
+					user, host = host[:at], host[at+1:]
+
+					if user == "" {
+						return nil, fmt.Errorf("%s site %q: invalid tunnel username", f.source, entry.name)
+					}
+				}
+
+				host, number, err := winSCPJumpAddress(host, user, entry.fields["tunnelportnumber"])
+				if err != nil {
+					return nil, fmt.Errorf("%s site %q: %w", f.source, entry.name, err)
+				}
+
+				jump := net.JoinHostPort(host, strconv.FormatUint(number, 10))
+				if user != "" {
+					jump = user + "@" + jump
+				}
+
 				options["proxyjump"] = []string{jump}
 			}
 		} else if method := entry.fields["proxymethod"]; method != "" && method != "0" {
@@ -164,7 +211,10 @@ func (f sitesFormat) Parse(input io.Reader) ([]Target, error) {
 			return nil, fmt.Errorf("%s site %q: unsupported ProxyType %q", f.source, entry.name, legacy)
 		}
 
-		targets = append(targets, Target{Name: uniqueName(taken, entry.name, host), Options: options})
+		targets = append(targets, Target{
+			Name: uniqueName(taken, entry.name, host), Options: options,
+			literalJump: winscp && len(options["proxyjump"]) != 0,
+		})
 	}
 
 	return targets, nil
@@ -212,13 +262,64 @@ func (f sitesFormat) Marshal(targets []Target) ([]byte, error) {
 		)
 
 		if winscp {
-			if jumpHost, jumpUser, jumpPort, err = winSCPJump(target.Options, endpoints); err != nil {
-				return nil, fmt.Errorf("winscp site %q: %w", target.Name, err)
+			options := target.Options
+
+			if command := strings.TrimSpace(first(options, "proxycommand")); command != "" && !strings.EqualFold(command, "none") {
+				return nil, fmt.Errorf("winscp site %q: exporting ProxyCommand is not supported", target.Name)
+			}
+
+			jump := strings.TrimSpace(first(options, "proxyjump"))
+			if jump != "" && !strings.EqualFold(jump, "none") {
+				if strings.ContainsRune(jump, ',') {
+					return nil, fmt.Errorf("winscp site %q: cannot export a ProxyJump chain", target.Name)
+				}
+
+				var user, port string
+
+				if name, address, ok := strings.Cut(jump, "@"); ok {
+					if name == "" {
+						return nil, fmt.Errorf("winscp site %q: invalid ProxyJump username", target.Name)
+					}
+
+					user, jump = name, address
+				}
+
+				host := jump
+
+				if hostname, number, err := net.SplitHostPort(jump); err == nil {
+					if number == "" {
+						return nil, fmt.Errorf("winscp site %q: empty ProxyJump port", target.Name)
+					}
+
+					host, port = hostname, number
+				}
+
+				if endpoint, exists := endpoints[host]; exists && !target.literalJump {
+					if endpoint.activeRoute() != "" {
+						return nil, fmt.Errorf("winscp site %q: cannot export a jump profile %q that uses another route", target.Name, host)
+					}
+
+					for _, path := range endpoint.Options["identityfile"] {
+						if path != "" && !strings.EqualFold(path, "none") {
+							return nil, fmt.Errorf("winscp site %q: cannot export a jump profile %q that uses an explicit IdentityFile", target.Name, host)
+						}
+					}
+
+					host = cmp.Or(first(endpoint.Options, "hostname"), host)
+					user = cmp.Or(user, first(endpoint.Options, "user"))
+					port = cmp.Or(port, first(endpoint.Options, "port"))
+				}
+
+				jumpHost, jumpPort, err = winSCPJumpAddress(host, user, port)
+				if err != nil {
+					return nil, fmt.Errorf("winscp site %q: %w", target.Name, err)
+				}
+
+				jumpUser = user
 			}
 		}
 
 		name := mungeSite(target.Name, winscp, false)
-		// Registry section keys are case-insensitive.
 		if previous, exists := sections[strings.ToLower(name)]; exists {
 			return nil, fmt.Errorf("%s: session name %q collides with %q", f.source, target.Name, previous)
 		}
@@ -241,6 +342,8 @@ func (f sitesFormat) Marshal(targets []Target) ([]byte, error) {
 			output = fmt.Appendf(output, "\"HostName\"=\"%s\"\r\n\"UserName\"=\"%s\"\r\n\"PortNumber\"=dword:%08x\r\n\"FSProtocol\"=dword:00000002\r\n", quote.Replace(host), quote.Replace(user), number)
 			if jumpHost != "" {
 				output = fmt.Appendf(output, "\"Tunnel\"=dword:00000001\r\n\"TunnelHostName\"=\"%s\"\r\n\"TunnelUserName\"=\"%s\"\r\n\"TunnelPortNumber\"=dword:%08x\r\n", jumpHost, jumpUser, jumpPort)
+			} else {
+				output = append(output, "\"Tunnel\"=dword:00000000\r\n"...)
 			}
 		default:
 			output = fmt.Appendf(output, "\"HostName\"=\"%s\"\r\n\"UserName\"=\"%s\"\r\n\"PortNumber\"=dword:%08x\r\n\"Protocol\"=\"ssh\"\r\n", quote.Replace(host), quote.Replace(user), number)
@@ -254,107 +357,6 @@ func (f sitesFormat) Marshal(targets []Target) ([]byte, error) {
 	}
 
 	return output, nil
-}
-
-func winSCPTunnel(fields map[string]string) (string, error) {
-	if method := fields["proxymethod"]; method != "" && method != "0" && !strings.EqualFold(method, "none") {
-		return "", fmt.Errorf("unsupported ProxyMethod %q", method)
-	}
-
-	switch enabled := strings.ToLower(fields["tunnel"]); enabled {
-	case "", "0", "false", "off":
-		return "", nil
-	case "true", "on":
-	default:
-		if n, err := strconv.ParseInt(enabled, 10, 32); err != nil {
-			return "", errors.New("invalid Tunnel setting")
-		} else if n == 0 {
-			return "", nil
-		}
-	}
-
-	for _, key := range slices.Sorted(maps.Keys(fields)) {
-		switch value := fields[key]; key {
-		case "tunnel", "tunnelhostname", "tunnelusername", "tunnelportnumber", "proxymethod":
-		case "tunnellocalportnumber":
-			if value != "" && value != "0" {
-				return "", fmt.Errorf("unsupported tunnel setting %s", key)
-			}
-		default:
-			if strings.HasPrefix(key, "tunnel") && value != "" {
-				return "", fmt.Errorf("unsupported tunnel setting %s", key)
-			}
-		}
-	}
-
-	host, user := fields["tunnelhostname"], fields["tunnelusername"]
-	if at := strings.LastIndexByte(host, '@'); at >= 0 {
-		user, host = host[:at], host[at+1:]
-		if user == "" {
-			return "", errors.New("invalid tunnel username")
-		}
-	}
-
-	host, number, err := winSCPJumpAddress(host, user, fields["tunnelportnumber"])
-	if err != nil {
-		return "", err
-	}
-
-	jump := net.JoinHostPort(host, strconv.FormatUint(number, 10))
-	if user != "" {
-		jump = user + "@" + jump
-	}
-
-	return jump, nil
-}
-
-func winSCPJump(options map[string][]string, endpoints map[string]Target) (string, string, uint64, error) {
-	if command := strings.TrimSpace(first(options, "proxycommand")); command != "" && !strings.EqualFold(command, "none") {
-		return "", "", 0, errors.New("exporting ProxyCommand is not supported")
-	}
-
-	jump := strings.TrimSpace(first(options, "proxyjump"))
-	if jump == "" || strings.EqualFold(jump, "none") {
-		return "", "", 0, nil
-	}
-
-	if strings.ContainsRune(jump, ',') {
-		return "", "", 0, errors.New("cannot export a ProxyJump chain")
-	}
-
-	var user, port string
-
-	if name, address, ok := strings.Cut(jump, "@"); ok {
-		if name == "" {
-			return "", "", 0, errors.New("invalid ProxyJump username")
-		}
-
-		user, jump = name, address
-	}
-
-	host := jump
-
-	if hostname, number, err := net.SplitHostPort(jump); err == nil {
-		if number == "" {
-			return "", "", 0, errors.New("empty ProxyJump port")
-		}
-
-		host, port = hostname, number
-	}
-
-	if endpoint, exists := endpoints[host]; exists {
-		if endpoint.activeRoute() != "" {
-			return "", "", 0, fmt.Errorf("cannot export a jump profile %q that uses another route", host)
-		}
-
-		host = cmp.Or(first(endpoint.Options, "hostname"), host)
-		user = cmp.Or(user, first(endpoint.Options, "user"))
-		port = cmp.Or(port, first(endpoint.Options, "port"))
-	}
-
-	host, number, err := winSCPJumpAddress(host, user, port)
-
-	return host, user, number, err
 }
 
 func winSCPJumpAddress(host, user, port string) (string, uint64, error) {

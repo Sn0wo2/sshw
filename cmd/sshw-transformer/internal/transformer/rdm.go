@@ -49,11 +49,6 @@ type rdmTerminal struct {
 	SSHGateways *rdmValue `json:"SSHGateways,omitempty" xml:"SSHGateways,omitempty"`
 }
 
-type rdmDocument struct {
-	XMLName     xml.Name        `json:"-"           xml:"RDMExport"`
-	Connections []rdmConnection `json:"Connections" xml:"Connections>Connection"`
-}
-
 type rdmFormat struct{ xml bool }
 
 func (rdmFormat) Parse(input io.Reader) ([]Target, error) {
@@ -62,9 +57,71 @@ func (rdmFormat) Parse(input io.Reader) ([]Target, error) {
 		return nil, err
 	}
 
-	entries, err := rdmEntries(strings.TrimSpace(text))
-	if err != nil {
-		return nil, err
+	text = strings.TrimSpace(text)
+
+	var entries []rdmConnection
+
+	switch {
+	case strings.HasPrefix(text, "<"):
+		decoder := xml.NewDecoder(strings.NewReader(text))
+		decoder.CharsetReader = func(label string, data io.Reader) (io.Reader, error) {
+			switch strings.ToLower(label) {
+			case "utf-16", "utf-16le", "utf-16be":
+				return data, nil
+			default:
+				return nil, fmt.Errorf("unsupported RDM XML encoding %q", label)
+			}
+		}
+
+		seenRoot := false
+
+		for {
+			token, err := decoder.Token()
+			if errors.Is(err, io.EOF) {
+				if !seenRoot {
+					return nil, errors.New("RDM XML has no root element")
+				}
+
+				break
+			}
+
+			if err != nil {
+				return nil, err
+			}
+
+			if start, ok := token.(xml.StartElement); ok {
+				seenRoot = true
+
+				if start.Name.Local != "Connection" {
+					continue
+				}
+
+				var entry rdmConnection
+				if err := decoder.DecodeElement(&entry, &start); err != nil {
+					return nil, err
+				}
+
+				entries = append(entries, entry)
+			}
+		}
+	case strings.HasPrefix(text, "["):
+		if err := json.Unmarshal([]byte(text), &entries); err != nil {
+			return nil, err
+		}
+	default:
+		var entry struct {
+			rdmConnection
+
+			Connections []rdmConnection `json:"Connections"`
+		}
+		if err := json.Unmarshal([]byte(text), &entry); err != nil {
+			return nil, err
+		}
+
+		entries = entry.Connections
+		if entry.Kind != "" {
+			entries = append(entries, entry.rdmConnection)
+		}
 	}
 
 	taken := make(map[string]int)
@@ -134,7 +191,10 @@ func (rdmFormat) Parse(input io.Reader) ([]Target, error) {
 }
 
 func (f rdmFormat) Marshal(targets []Target) ([]byte, error) {
-	document := rdmDocument{Connections: make([]rdmConnection, 0, len(targets))}
+	document := struct {
+		XMLName     xml.Name        `json:"-"           xml:"RDMExport"`
+		Connections []rdmConnection `json:"Connections" xml:"Connections>Connection"`
+	}{Connections: make([]rdmConnection, 0, len(targets))}
 
 	for _, target := range targets {
 		if key := target.activeRoute(); key != "" {
@@ -161,62 +221,4 @@ func (f rdmFormat) Marshal(targets []Target) ([]byte, error) {
 	}
 
 	return json.MarshalIndent(document, "", "  ")
-}
-
-func rdmEntries(text string) ([]rdmConnection, error) {
-	var entries []rdmConnection
-
-	switch {
-	case strings.HasPrefix(text, "<"):
-		decoder := xml.NewDecoder(strings.NewReader(text))
-		decoder.CharsetReader = func(label string, data io.Reader) (io.Reader, error) {
-			switch strings.ToLower(label) {
-			case "utf-16", "utf-16le", "utf-16be":
-				return data, nil
-			default:
-				return nil, fmt.Errorf("unsupported RDM XML encoding %q", label)
-			}
-		}
-
-		for {
-			token, err := decoder.Token()
-			if errors.Is(err, io.EOF) {
-				return entries, nil
-			}
-
-			if err != nil {
-				return nil, err
-			}
-
-			if start, ok := token.(xml.StartElement); ok && start.Name.Local == "Connection" {
-				var entry rdmConnection
-				if err := decoder.DecodeElement(&entry, &start); err != nil {
-					return nil, err
-				}
-
-				entries = append(entries, entry)
-			}
-		}
-	case strings.HasPrefix(text, "["):
-		if err := json.Unmarshal([]byte(text), &entries); err != nil {
-			return nil, err
-		}
-
-		return entries, nil
-	default:
-		var entry struct {
-			rdmConnection
-
-			Connections []rdmConnection `json:"Connections"`
-		}
-		if err := json.Unmarshal([]byte(text), &entry); err != nil {
-			return nil, err
-		}
-
-		if entry.Kind != "" {
-			return append(entry.Connections, entry.rdmConnection), nil
-		}
-
-		return entry.Connections, nil
-	}
 }

@@ -24,6 +24,7 @@ type tabbyOptions struct {
 	HTTPProxyHost    string   `yaml:"httpProxyHost"`
 }
 
+//nolint:maintidx // single-use helpers are inlined into this entry point.
 func (tabbyFormat) Parse(input io.Reader) ([]Target, error) {
 	type profileOptions struct {
 		Options map[string]yaml.Node
@@ -84,8 +85,21 @@ func (tabbyFormat) Parse(input io.Reader) ([]Target, error) {
 			continue
 		}
 
-		options, err := decodeTabbyOptions(document.ProfileDefaults["ssh"].Options, groups[profile.Group], profile.Options)
-		if err != nil {
+		fields := map[string]yaml.Node{
+			"user": {Kind: yaml.ScalarNode, Tag: "!!str", Value: "root"},
+			"port": {Kind: yaml.ScalarNode, Tag: "!!int", Value: "22"},
+		}
+		maps.Copy(fields, document.ProfileDefaults["ssh"].Options)
+		maps.Copy(fields, groups[profile.Group])
+		maps.Copy(fields, profile.Options)
+
+		node := yaml.Node{Kind: yaml.MappingNode}
+		for key, value := range fields {
+			node.Content = append(node.Content, &yaml.Node{Kind: yaml.ScalarNode, Value: key}, &value)
+		}
+
+		var options tabbyOptions
+		if err := node.Decode(&options); err != nil {
 			return nil, fmt.Errorf("tabby profile %q: %w", profile.Name, err)
 		}
 
@@ -135,9 +149,35 @@ func (tabbyFormat) Parse(input io.Reader) ([]Target, error) {
 			}
 		}
 
-		target, err := options.target(name, cmp.Or(host, name), command)
-		if err != nil {
-			return nil, err
+		target := map[string][]string{"hostname": {cmp.Or(host, name)}}
+
+		if options.User != "" {
+			target["user"] = []string{options.User}
+		}
+
+		if port := strings.TrimSpace(options.Port); port != "" && port != "0" {
+			if number, err := strconv.ParseUint(port, 10, 16); err != nil || number == 0 {
+				return nil, fmt.Errorf("tabby profile %q has invalid port", name)
+			}
+
+			target["port"] = []string{port}
+		}
+
+		for _, path := range options.PrivateKeys {
+			if strings.TrimSpace(path) == "" {
+				continue
+			}
+
+			path = strings.TrimPrefix(path, "file://")
+			if path == "" || strings.Contains(path, "://") || strings.ContainsFunc(path, unicode.IsControl) || strings.Contains(path, "-----BEGIN ") {
+				return nil, fmt.Errorf("tabby profile %q has an invalid private key path", name)
+			}
+
+			target["identityfile"] = append(target["identityfile"], path)
+		}
+
+		if command != "" {
+			target["proxycommand"] = []string{command}
 		}
 
 		id := profile.ID
@@ -253,6 +293,10 @@ func (tabbyFormat) Marshal(targets []Target) ([]byte, error) {
 		}
 
 		if command := first(target.Options, "proxycommand"); strings.TrimSpace(command) != "" && !strings.EqualFold(strings.TrimSpace(command), "none") {
+			if strings.EqualFold(first(target.Options, "proxyusefdpass"), "yes") {
+				return nil, fmt.Errorf("tabby profile %q cannot preserve ProxyUseFdpass", target.Name)
+			}
+
 			if strings.ContainsRune(command, '%') {
 				return nil, fmt.Errorf("tabby profile %q cannot preserve OpenSSH ProxyCommand percent tokens", target.Name)
 			}
@@ -280,62 +324,6 @@ func (tabbyFormat) Marshal(targets []Target) ([]byte, error) {
 	}
 
 	return yaml.Dump(document, yaml.WithV3Defaults(), yaml.WithIndent(2), yaml.WithLineWidth(-1))
-}
-
-func (options tabbyOptions) target(name, host, command string) (map[string][]string, error) {
-	target := map[string][]string{"hostname": {host}}
-	if options.User != "" {
-		target["user"] = []string{options.User}
-	}
-
-	if port := strings.TrimSpace(options.Port); port != "" && port != "0" {
-		if number, err := strconv.ParseUint(port, 10, 16); err != nil || number == 0 {
-			return nil, fmt.Errorf("tabby profile %q has invalid port", name)
-		}
-
-		target["port"] = []string{port}
-	}
-
-	for _, path := range options.PrivateKeys {
-		if strings.TrimSpace(path) == "" {
-			continue
-		}
-
-		path = strings.TrimPrefix(path, "file://")
-		if path == "" || strings.Contains(path, "://") || strings.ContainsFunc(path, unicode.IsControl) || strings.Contains(path, "-----BEGIN ") {
-			return nil, fmt.Errorf("tabby profile %q has an invalid private key path", name)
-		}
-
-		target["identityfile"] = append(target["identityfile"], path)
-	}
-
-	if command != "" {
-		target["proxycommand"] = []string{command}
-	}
-
-	return target, nil
-}
-
-func decodeTabbyOptions(layers ...map[string]yaml.Node) (tabbyOptions, error) {
-	fields := map[string]yaml.Node{
-		"user": {Kind: yaml.ScalarNode, Tag: "!!str", Value: "root"},
-		"port": {Kind: yaml.ScalarNode, Tag: "!!int", Value: "22"},
-	}
-	for _, layer := range layers {
-		maps.Copy(fields, layer)
-	}
-
-	node := yaml.Node{Kind: yaml.MappingNode}
-	for key, value := range fields {
-		node.Content = append(node.Content, &yaml.Node{Kind: yaml.ScalarNode, Value: key}, &value)
-	}
-
-	var options tabbyOptions
-	if err := node.Decode(&options); err != nil {
-		return tabbyOptions{}, err
-	}
-
-	return options, nil
 }
 
 func tabbyID(name string) string {

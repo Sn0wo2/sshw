@@ -57,10 +57,7 @@ func (openSSHFormat) Parse(input io.Reader) ([]Target, error) {
 			if slices.Contains(tokens, "") {
 				return nil, fmt.Errorf("openssh line %d: Host requires a pattern", number+1)
 			}
-			// Patterns of one Host line stay grouped in source order. A block
-			// only merges into the directly preceding one with an identical
-			// pattern list: then nothing sits between them, so the combined
-			// options resolve exactly like the original consecutive blocks.
+
 			if len(targets) == 0 || targets[len(targets)-1].Name != args {
 				targets = append(targets, Target{Name: args, Options: map[string][]string{}})
 			}
@@ -77,7 +74,7 @@ func (openSSHFormat) Parse(input io.Reader) ([]Target, error) {
 				return nil, fmt.Errorf("openssh line %d: %s expects a limit and an optional interval", number+1, keyword)
 			}
 
-			if key != "proxycommand" && opensshKeywords[key] != "" {
+			if key != "proxycommand" && (opensshKeywords[key] != "" || key == "connecttimeout" || key == "proxyusefdpass") {
 				if len(tokens) != 1 {
 					return nil, fmt.Errorf("openssh line %d: %s expects one argument", number+1, keyword)
 				}
@@ -85,8 +82,27 @@ func (openSSHFormat) Parse(input io.Reader) ([]Target, error) {
 				args = tokens[0]
 			}
 
-			if err := addOption(targets[len(targets)-1].Options, key, args); err != nil {
-				return nil, fmt.Errorf("openssh line %d: %w", number+1, err)
+			options := targets[len(targets)-1].Options
+
+			switch key {
+			case "challengeresponseauthentication":
+				mergeOption(options, "kbdinteractiveauthentication", args)
+			case "hostbasedkeytypes":
+				mergeOption(options, "hostbasedacceptedalgorithms", args)
+			case "pubkeyacceptedkeytypes":
+				mergeOption(options, "pubkeyacceptedalgorithms", args)
+			case "port":
+				if port, err := net.LookupPort("tcp", args); err != nil || port == 0 {
+					return nil, fmt.Errorf("openssh line %d: invalid port %q", number+1, args)
+				}
+
+				mergeOption(options, key, args)
+			case "proxyjump":
+				if _, exists := options[key]; !exists && len(options["proxycommand"]) == 0 {
+					options[key] = []string{args}
+				}
+			default:
+				mergeOption(options, key, args)
 			}
 		}
 	}
@@ -138,35 +154,10 @@ func (openSSHFormat) Marshal(targets []Target) ([]byte, error) {
 	return output.Bytes(), nil
 }
 
-func addOption(options map[string][]string, key, value string) error {
-	switch key {
-	case "challengeresponseauthentication":
-		key = "kbdinteractiveauthentication"
-	case "hostbasedkeytypes":
-		key = "hostbasedacceptedalgorithms"
-	case "pubkeyacceptedkeytypes":
-		key = "pubkeyacceptedalgorithms"
-	case "port":
-		if n, err := net.LookupPort("tcp", value); err != nil || n == 0 {
-			return fmt.Errorf("invalid port %q", value)
-		}
-	case "proxyjump":
-		if _, exists := options[key]; !exists && len(options["proxycommand"]) == 0 {
-			options[key] = []string{value}
-		}
-
-		return nil
-	}
-
-	mergeOption(options, key, value)
-
-	return nil
-}
-
 func mergeOption(options map[string][]string, key, value string) {
 	switch key {
 	case "connecttimeout":
-		if previous := first(options, key); previous == "" || strings.EqualFold(previous, "none") {
+		if previous := first(options, key); previous == "" || previous == "none" {
 			options[key] = []string{value}
 		}
 	case "identityfile", "certificatefile", "localforward", "remoteforward", "dynamicforward", "sendenv", "setenv":
