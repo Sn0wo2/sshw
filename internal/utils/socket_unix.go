@@ -1,6 +1,6 @@
 //go:build linux || darwin
 
-package session
+package utils
 
 import (
 	"errors"
@@ -10,10 +10,10 @@ import (
 	"syscall"
 )
 
-func socketDir() (string, error) {
+func (s Socket) PrivateDir() (string, error) {
 	uid := os.Geteuid()
 
-	dir := filepath.Join("/tmp", "sshw-"+strconv.Itoa(uid))
+	dir := filepath.Join("/tmp", s.UnixPrefix+"-"+strconv.Itoa(uid))
 	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
 		return "", err
 	}

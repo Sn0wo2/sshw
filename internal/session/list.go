@@ -17,7 +17,7 @@ type Info struct {
 }
 
 func List() ([]Info, error) {
-	dir, err := socketDir()
+	dir, err := socket.PrivateDir()
 	if err != nil {
 		return nil, err
 	}

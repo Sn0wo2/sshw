@@ -19,7 +19,45 @@ type loginEndpoint struct {
 }
 
 func loginEndpoints(ctx context.Context, cmd *exec.Cmd, args Arguments, host string) ([]loginEndpoint, error) {
-	configFile, hasConfigFile := jumpConfigFile(args)
+	var (
+		configFile             string
+		hasConfigFile, hasHost bool
+	)
+
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			break
+		}
+
+		if !strings.HasPrefix(arg, "-") || len(arg) == 1 {
+			if hasHost {
+				break
+			}
+
+			hasHost = true
+
+			continue
+		}
+
+		for j := 1; j < len(arg); j++ {
+			if strings.IndexByte(optionsWithOperand, arg[j]) < 0 {
+				continue
+			}
+
+			value := arg[j+1:]
+			if value == "" && i+1 < len(args) {
+				i++
+				value = args[i]
+			}
+
+			if arg[j] == 'F' {
+				configFile, hasConfigFile = value, true
+			}
+
+			break
+		}
+	}
 
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -84,9 +122,45 @@ func loginEndpoints(ctx context.Context, cmd *exec.Cmd, args Arguments, host str
 			return nil, errors.New("ProxyJump exceeded 32 hops (possible configuration cycle)")
 		}
 
-		prefix, nextUser, nextHost, nextPort, err := parseJump(chain)
-		if err != nil {
-			return nil, err
+		var prefix, nextUser, nextHost, nextPort string
+
+		hop := chain
+		if i := strings.LastIndexByte(chain, ','); i >= 0 {
+			prefix, hop = chain[:i], chain[i+1:]
+		}
+
+		if strings.HasPrefix(hop, "ssh://") {
+			uri, err := url.Parse(hop)
+			if err != nil || uri.Hostname() == "" {
+				return nil, fmt.Errorf("invalid ProxyJump hop %q", hop)
+			}
+
+			nextUser, nextHost, nextPort = uri.User.Username(), uri.Hostname(), uri.Port()
+		} else {
+			nextHost = hop
+			if i := strings.LastIndexByte(nextHost, '@'); i >= 0 {
+				nextUser, nextHost = nextHost[:i], nextHost[i+1:]
+			}
+
+			switch {
+			case strings.HasPrefix(nextHost, "[") && strings.HasSuffix(nextHost, "]"):
+				nextHost = nextHost[1 : len(nextHost)-1]
+			case strings.Contains(nextHost, ":"):
+				nextHost, nextPort, err = net.SplitHostPort(nextHost)
+				if err != nil {
+					return nil, fmt.Errorf("invalid ProxyJump hop %q: %w", hop, err)
+				}
+			}
+		}
+
+		if nextHost == "" {
+			return nil, fmt.Errorf("invalid ProxyJump hop %q", hop)
+		}
+
+		if nextPort != "" {
+			if n, err := strconv.ParseUint(nextPort, 10, 16); err != nil || n == 0 {
+				return nil, fmt.Errorf("invalid ProxyJump port %q", nextPort)
+			}
 		}
 
 		args = Arguments{"-W", net.JoinHostPort(hostname, port)}
@@ -109,91 +183,4 @@ func loginEndpoints(ctx context.Context, cmd *exec.Cmd, args Arguments, host str
 		host = nextHost
 		args = append(args, "--", host)
 	}
-}
-
-func jumpConfigFile(args Arguments) (string, bool) {
-	var (
-		file             string
-		hasFile, hasHost bool
-	)
-
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		if arg == "--" {
-			break
-		}
-
-		if !strings.HasPrefix(arg, "-") || len(arg) == 1 {
-			if hasHost {
-				break
-			}
-
-			hasHost = true
-
-			continue
-		}
-
-		for j := 1; j < len(arg); j++ {
-			if !strings.ContainsRune("BbcDEeFIiJLlmOoPpQRSWw", rune(arg[j])) {
-				continue
-			}
-
-			value := arg[j+1:]
-			if value == "" && i+1 < len(args) {
-				i++
-				value = args[i]
-			}
-
-			if arg[j] == 'F' {
-				file, hasFile = value, true
-			}
-
-			break
-		}
-	}
-
-	return file, hasFile
-}
-
-func parseJump(chain string) (prefix, user, host, port string, err error) {
-	hop := chain
-	if i := strings.LastIndexByte(chain, ','); i >= 0 {
-		prefix, hop = chain[:i], chain[i+1:]
-	}
-
-	if strings.HasPrefix(hop, "ssh://") {
-		uri, parseErr := url.Parse(hop)
-		if parseErr != nil || uri.Hostname() == "" {
-			return "", "", "", "", fmt.Errorf("invalid ProxyJump hop %q", hop)
-		}
-
-		user, host, port = uri.User.Username(), uri.Hostname(), uri.Port()
-	} else {
-		host = hop
-		if i := strings.LastIndexByte(host, '@'); i >= 0 {
-			user, host = host[:i], host[i+1:]
-		}
-
-		switch {
-		case strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]"):
-			host = host[1 : len(host)-1]
-		case strings.Contains(host, ":"):
-			host, port, err = net.SplitHostPort(host)
-			if err != nil {
-				return "", "", "", "", fmt.Errorf("invalid ProxyJump hop %q: %w", hop, err)
-			}
-		}
-	}
-
-	if host == "" {
-		return "", "", "", "", fmt.Errorf("invalid ProxyJump hop %q", hop)
-	}
-
-	if port != "" {
-		if n, parseErr := strconv.ParseUint(port, 10, 16); parseErr != nil || n == 0 {
-			return "", "", "", "", fmt.Errorf("invalid ProxyJump port %q", port)
-		}
-	}
-
-	return prefix, user, host, port, nil
 }

@@ -1,178 +1,101 @@
 package ssh
 
 import (
-	"bytes"
 	"errors"
+	"fmt"
 	"io"
-	"os"
 	"os/exec"
-	"sync"
-	"sync/atomic"
+	"strings"
+	"unicode"
+	"unicode/utf8"
 
-	"github.com/Sn0wo2/sshw/internal/expect"
+	"github.com/charmbracelet/x/ansi"
+
+	"github.com/Sn0wo2/sshw/internal/plugin"
 	"github.com/Sn0wo2/sshw/internal/terminal"
-	"github.com/Sn0wo2/sshw/internal/utils"
-
-	"golang.org/x/term"
 )
 
-func runTerminal(cmd *exec.Cmd, rules *expect.Expect) (int, error) {
-	restore, err := terminal.Raw()
-	if err != nil {
-		return 1, err
-	}
+type terminalSession struct {
+	sender
 
-	defer restore()
+	rules  plugin.PromptSession
+	output diagnosticOutput
+	notice *notice
+	pty    *terminal.Terminal
+}
 
-	size := terminal.CurrentSize()
-
+func startTerminal(cmd *exec.Cmd, size terminal.Size, rules plugin.PromptSession, out io.Writer, notices bool) (*terminalSession, error) {
 	t, err := terminal.Start(cmd, size)
 	if err != nil {
-		return 1, err
+		return nil, err
 	}
 
-	defer func() { _ = t.Close() }()
-	defer terminal.WatchSize(size, func(s terminal.Size) { _ = t.Resize(s) })()
+	s := &terminalSession{sender: sender{out: t}, rules: rules, output: diagnosticOutput{out: out}, pty: t}
+	if notices {
+		s.notice = &notice{out: out}
+		s.output.out = s.notice
+	}
 
-	input := &sessionInput{sender: sender{out: t}, rules: rules}
-	output := diagnosticOutput{out: os.Stdout}
+	return s, nil
+}
 
+func (s *terminalSession) Write(p []byte) (int, error) {
+	if s.notice != nil {
+		_ = s.notice.Clear()
+	}
+
+	var err error
+	if s.rules != nil {
+		err = s.rules.Input(p, s.Send)
+	} else {
+		err = s.Send(p)
+	}
+
+	if err != nil {
+		return 0, err
+	}
+
+	return len(p), nil
+}
+
+func (s *terminalSession) drain(publish func([]byte)) (int, error) {
 	var hint func(string) bool
+	if s.notice != nil {
+		hint = func(text string) bool {
+			s.notice.mu.Lock()
+			defer s.notice.mu.Unlock()
 
-	if term.IsTerminal(int(os.Stdout.Fd())) {
-		input.notice = &notice{out: os.Stdout}
-		output.out, hint = input.notice, input.notice.Show
+			if s.notice.clear() != nil || !utf8.ValidString(text) || strings.ContainsFunc(text, unicode.IsControl) {
+				return false
+			}
 
-		defer func() { _ = input.notice.Clear() }()
+			_, err := fmt.Fprintf(s.notice.out, "\x1b[?7l\x1b[2m%s\x1b[22m\x1b[?7h", text)
+			s.notice.visible = err == nil
+			s.notice.width = ansi.StringWidth(text)
+
+			return s.notice.visible
+		}
 	}
 
-	go func() { _, _ = io.Copy(input, os.Stdin) }()
-
-	code, err := t.Drain(func(p []byte) error {
-		if _, err := output.Write(p); err != nil {
+	code, err := s.pty.Drain(func(p []byte) error {
+		if _, err := s.output.Write(p); err != nil {
 			return err
 		}
 
-		rules.Feed(p, input.Send, hint)
+		if s.rules != nil {
+			s.rules.Feed(p, s.Send, hint)
+		}
+
+		if publish != nil {
+			publish(p)
+		}
 
 		return nil
 	})
 
-	return code, errors.Join(err, output.flush())
+	return code, errors.Join(err, s.output.flush())
 }
 
-func runRedirected(cmd *exec.Cmd, rules *expect.Expect) (int, error) {
-	reader, writer, err := os.Pipe()
-	if err != nil {
-		return 1, err
-	}
+type streamWriter func([]byte) (int, error)
 
-	defer func() { _ = reader.Close() }()
-	defer func() { _ = writer.Close() }()
-
-	input := &sender{out: writer}
-	responses := make(chan []byte, 16)
-	done := make(chan struct{})
-	ioErrors := make(chan error, 3)
-
-	var (
-		inputClosed atomic.Bool
-		mu          sync.Mutex
-	)
-
-	observe := func(out io.Writer) inputWriter {
-		return func(p []byte) error {
-			if _, err := out.Write(p); err != nil {
-				ioErrors <- err
-				_ = cmd.Process.Kill()
-
-				return err
-			}
-
-			mu.Lock()
-			defer mu.Unlock()
-
-			if !inputClosed.Load() {
-				rules.Feed(p, func(secret []byte) error {
-					if len(responses) == cap(responses) {
-						return errors.New("SSH credential response queue is full")
-					}
-
-					response := bytes.Clone(secret)
-
-					response[len(response)-1] = '\n'
-					responses <- response
-
-					return nil
-				}, nil)
-			}
-
-			return nil
-		}
-	}
-
-	output := diagnosticOutput{out: os.Stderr}
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = reader, observe(os.Stdout), observe(&output)
-
-	if err := cmd.Start(); err != nil {
-		return 1, err
-	}
-
-	_ = reader.Close()
-
-	go func() {
-		for {
-			select {
-			case secret := <-responses:
-				_ = input.Send(secret)
-				clear(secret)
-			case <-done:
-				return
-			}
-		}
-	}()
-
-	go func() {
-		buf := make([]byte, 8192)
-
-		for {
-			n, err := os.Stdin.Read(buf)
-			if n > 0 && input.Send(buf[:n]) != nil {
-				return
-			}
-
-			switch {
-			case errors.Is(err, io.EOF):
-				inputClosed.Store(true)
-				_ = writer.Close()
-
-				return
-			case err != nil:
-				ioErrors <- err
-
-				_ = cmd.Process.Kill()
-
-				return
-			}
-		}
-	}()
-
-	code, err := utils.ExitCode(cmd.Wait())
-
-	close(done)
-	_ = writer.Close()
-
-	for len(responses) > 0 {
-		select {
-		case secret := <-responses:
-			clear(secret)
-		default:
-		}
-	}
-
-	for len(ioErrors) > 0 {
-		err = errors.Join(err, <-ioErrors)
-	}
-
-	return code, errors.Join(err, output.flush())
-}
+func (w streamWriter) Write(p []byte) (int, error) { return w(p) }

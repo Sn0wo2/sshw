@@ -1,4 +1,4 @@
-package session
+package utils
 
 import (
 	"errors"
@@ -9,7 +9,7 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func socketDir() (string, error) {
+func (s Socket) PrivateDir() (string, error) {
 	cache, err := os.UserCacheDir()
 	if err != nil {
 		return "", err
@@ -27,7 +27,7 @@ func socketDir() (string, error) {
 		return "", err
 	}
 
-	dir := filepath.Join(cache, "sshw-sessions")
+	dir := filepath.Join(cache, s.WindowsName)
 
 	path, err := windows.UTF16PtrFromString(dir)
 	if err != nil {
