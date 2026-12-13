@@ -2,11 +2,19 @@ package bar
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/Sn0wo2/sshw/internal/config"
 	"github.com/Sn0wo2/sshw/internal/plugin"
+	"github.com/Sn0wo2/sshw/internal/utils"
+
+	"github.com/gofrs/flock"
 )
 
 type Bar struct {
@@ -14,14 +22,7 @@ type Bar struct {
 	command           string
 }
 
-func Definition() plugin.Definition {
-	return plugin.Definition{
-		Metadata: plugin.Metadata{ID: "bar", Description: "Display command output in the terminal footer", Needs: []string{"renderer"}},
-		New:      func() any { return &Bar{} },
-	}
-}
-
-func (b *Bar) Configure(cfg plugin.Config) error {
+func (b *Bar) Configure(cfg config.PluginConfig) error {
 	settings := struct{ Interval, Timeout, Command string }{
 		Interval: "5s", Timeout: "3s",
 		Command: `exec env "PATH=/bin:$PATH" bash --noprofile --norc -c '` + strings.ReplaceAll(`export LC_ALL=C
@@ -55,16 +56,16 @@ Darwin)
 esac
 emit "$(df -P / | awk 'NR==2 && $5 ~ /^[0-9]+%$/ { printf "Disk %s",$5 }')"`, "'", `'"'"'`) + "'",
 	}
-	if err := cfg.Decode(&settings); err != nil {
+	if err := config.DecodePlugin(cfg, &settings); err != nil {
 		return err
 	}
 
-	interval, err := plugin.PositiveDuration("plugin bar: Interval", settings.Interval)
+	interval, err := (utils.Duration{}).Positive("plugin bar: Interval", settings.Interval)
 	if err != nil {
 		return err
 	}
 
-	timeout, err := plugin.PositiveDuration("plugin bar: Timeout", settings.Timeout)
+	timeout, err := (utils.Duration{}).Positive("plugin bar: Timeout", settings.Timeout)
 	if err != nil {
 		return err
 	}
@@ -79,21 +80,94 @@ emit "$(df -P / | awk 'NR==2 && $5 ~ /^[0-9]+%$/ { printf "Disk %s",$5 }')"`, "'
 }
 
 func (b *Bar) Collect(ctx context.Context, render plugin.Renderer, key string, exec func(context.Context, string) ([]byte, error)) {
-	if key == "" || b.runShared(ctx, render, key, exec) != nil && ctx.Err() == nil {
-		_ = b.run(ctx, render, func() (string, error) { return b.sample(ctx, exec), nil })
-	}
-}
+	sample := func() string {
+		ctx, cancel := context.WithTimeout(ctx, b.timeout)
+		defer cancel()
 
-func (b *Bar) sample(ctx context.Context, exec func(context.Context, string) ([]byte, error)) string {
-	ctx, cancel := context.WithTimeout(ctx, b.timeout)
-	defer cancel()
+		output, err := exec(ctx, b.command)
+		if err != nil {
+			return ""
+		}
 
-	output, err := exec(ctx, b.command)
-	if err != nil {
-		return ""
+		return strings.TrimRight(string(output), "\r\n")
 	}
 
-	return strings.TrimRight(string(output), "\r\n")
+	runShared := func() error {
+		dir, err := os.UserCacheDir()
+		if err != nil {
+			return err
+		}
+
+		dir = filepath.Join(dir, "sshw", "bar")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return err
+		}
+
+		sum := sha256.Sum256([]byte(key + "\x00" + b.interval.String() + "\x00" + b.timeout.String() + "\x00" + b.command))
+		base := filepath.Join(dir, hex.EncodeToString(sum[:]))
+		collector, snapshot := flock.New(base+".collector"), flock.New(base+".lock")
+		path := base + ".txt"
+		wait := min(b.interval, 20*time.Millisecond)
+		owner := false
+
+		defer func() {
+			if owner {
+				if locked, _ := snapshot.TryLock(); locked {
+					_ = os.Remove(path)
+					_ = snapshot.Unlock()
+				}
+			}
+
+			_ = snapshot.Close()
+			_ = collector.Close()
+		}()
+
+		return b.run(ctx, render, func() (string, error) {
+			if !owner {
+				locked, err := collector.TryLock()
+				if err != nil {
+					return "", err
+				}
+
+				owner = locked
+			}
+
+			if owner {
+				text := sample()
+
+				locked, err := snapshot.TryLockContext(ctx, wait)
+				if err != nil {
+					return "", err
+				}
+
+				if locked {
+					_ = os.WriteFile(path, []byte(text), 0o600)
+					_ = snapshot.Unlock()
+				}
+
+				return text, nil
+			}
+
+			if locked, err := snapshot.TryLockContext(ctx, wait); err != nil || !locked {
+				return "", err
+			}
+
+			defer func() { _ = snapshot.Unlock() }()
+
+			info, err := os.Stat(path)
+			if err == nil && time.Since(info.ModTime()) <= b.interval+b.timeout {
+				data, _ := os.ReadFile(path) //nolint:gosec // G304: the snapshot path is derived from the user cache directory.
+
+				return string(data), nil
+			}
+
+			return "", nil
+		})
+	}
+
+	if key == "" || runShared() != nil && ctx.Err() == nil {
+		_ = b.run(ctx, render, func() (string, error) { return sample(), nil })
+	}
 }
 
 func (b *Bar) run(ctx context.Context, render plugin.Renderer, sample func() (string, error)) error {

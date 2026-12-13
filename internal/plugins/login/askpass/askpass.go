@@ -62,7 +62,35 @@ func Configure(cmd *exec.Cmd, quiet bool, respond func(string) ([]byte, error)) 
 			go func() {
 				defer func() { <-slots }()
 
-				if err := answer(conn, token, &serial, respond); err != nil && !quiet {
+				err := func() error {
+					defer func() { _ = conn.Close() }()
+
+					_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+
+					var req request
+					if json.NewDecoder(io.LimitReader(conn, 8192)).Decode(&req) != nil ||
+						subtle.ConstantTimeCompare([]byte(req.Token), []byte(token)) != 1 {
+						return nil
+					}
+
+					serial.Lock()
+					secret, err := respond(req.Prompt)
+					serial.Unlock()
+
+					defer clear(secret)
+
+					reply := response{Value: secret}
+
+					if err != nil {
+						message := err.Error()
+						reply = response{Error: &message}
+					}
+
+					_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
+
+					return json.NewEncoder(conn).Encode(reply)
+				}()
+				if err != nil && !quiet {
 					_ = caelum.Warn("SSH authentication failed", caelum.Err(err))
 				}
 			}()
@@ -104,7 +132,35 @@ func Handle(args []string) (bool, error) {
 		strings.Contains(args[0], "Are you sure you want to continue connecting"):
 		secret, err = Console(args[0])
 	default:
-		secret, err = requestSecret(address, token, args[0])
+		secret, err = func() ([]byte, error) {
+			conn, err := net.DialTimeout("tcp4", address, 2*time.Second) //nolint:gosec // G704: Handle only accepts a loopback endpoint.
+			if err != nil {
+				return nil, err
+			}
+
+			defer func() { _ = conn.Close() }()
+
+			_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
+
+			if err := json.NewEncoder(conn).Encode(request{token, args[0]}); err != nil {
+				return nil, err
+			}
+
+			var reply response
+			if err := json.NewDecoder(io.LimitReader(conn, 1<<20)).Decode(&reply); err != nil {
+				clear(reply.Value)
+
+				return nil, fmt.Errorf("read SSH askpass response: %w", err)
+			}
+
+			if reply.Error != nil {
+				clear(reply.Value)
+
+				return nil, errors.New(*reply.Error)
+			}
+
+			return reply.Value, nil
+		}()
 		if err == nil && secret == nil {
 			secret, err = Console(args[0])
 		}
@@ -123,65 +179,6 @@ func Handle(args []string) (bool, error) {
 	_, err = fmt.Fprintln(os.Stdout)
 
 	return true, err
-}
-
-func answer(conn net.Conn, token string, serial *sync.Mutex, respond func(string) ([]byte, error)) error {
-	defer func() { _ = conn.Close() }()
-
-	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
-
-	var req request
-	if json.NewDecoder(io.LimitReader(conn, 8192)).Decode(&req) != nil ||
-		subtle.ConstantTimeCompare([]byte(req.Token), []byte(token)) != 1 {
-		return nil
-	}
-
-	serial.Lock()
-	secret, err := respond(req.Prompt)
-	serial.Unlock()
-
-	defer clear(secret)
-
-	reply := response{Value: secret}
-
-	if err != nil {
-		message := err.Error()
-		reply = response{Error: &message}
-	}
-
-	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
-
-	return json.NewEncoder(conn).Encode(reply)
-}
-
-func requestSecret(address, token, prompt string) ([]byte, error) {
-	conn, err := net.DialTimeout("tcp4", address, 2*time.Second) //nolint:gosec // G704: Handle only accepts a loopback endpoint.
-	if err != nil {
-		return nil, err
-	}
-
-	defer func() { _ = conn.Close() }()
-
-	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
-
-	if err := json.NewEncoder(conn).Encode(request{token, prompt}); err != nil {
-		return nil, err
-	}
-
-	var reply response
-	if err := json.NewDecoder(io.LimitReader(conn, 1<<20)).Decode(&reply); err != nil {
-		clear(reply.Value)
-
-		return nil, fmt.Errorf("read SSH askpass response: %w", err)
-	}
-
-	if reply.Error != nil {
-		clear(reply.Value)
-
-		return nil, errors.New(*reply.Error)
-	}
-
-	return reply.Value, nil
 }
 
 func Console(prompt string) ([]byte, error) {

@@ -1,13 +1,56 @@
 package plugin
 
 import (
-	"fmt"
+	"context"
+	"io"
 	"time"
+
+	"github.com/Sn0wo2/sshw/internal/config"
+	"github.com/Sn0wo2/sshw/internal/terminal"
 )
 
-type Config interface {
-	Decode(dst any) error
-	Enabled() (enabled, explicit bool, err error)
+type Capabilities struct {
+	Credentials Credentials
+	Login       Login
+	Prompt      Prompt
+	Display     Display
+	Footer      Footer
+	Hooks       SessionHooks
+}
+
+type Credentials interface {
+	CredentialLookup
+	Set(name string, quiet bool) error
+	Delete(name string) error
+}
+
+type Display interface {
+	Renderer
+	io.Writer
+	Attach(cfg config.PluginConfig, output io.Writer, size terminal.Size) (time.Duration, error)
+	Layout(size terminal.Size) (terminal.Size, error)
+	Reset(height int) error
+}
+
+type Footer interface {
+	Configure(cfg config.PluginConfig) error
+	Collect(ctx context.Context, render Renderer, key string, exec func(context.Context, string) ([]byte, error))
+}
+
+type SessionHooks interface {
+	BindSession(ctx context.Context, global, host config.PluginConfig, mux, destination string, remote func(context.Context, string) ([]byte, error)) (func(SessionEvent), error)
+}
+
+type SessionEventKind string
+
+const (
+	SessionStarted  SessionEventKind = "start"
+	SessionAttached SessionEventKind = "attach"
+)
+
+type SessionEvent struct {
+	Kind SessionEventKind
+	ID   string
 }
 
 type Widget interface {
@@ -19,23 +62,44 @@ type Renderer interface {
 	Mount(id string) (Widget, error)
 }
 
-func DecodeScoped(global, host Config, settings, local any) (bool, error) {
-	if enabled, explicit, err := host.Enabled(); err != nil || explicit && !enabled {
-		return false, err
-	}
-
-	if err := global.Decode(settings); err != nil {
-		return false, err
-	}
-
-	return true, host.Decode(local)
+type Metadata struct {
+	ID          string
+	Description string
+	Needs       []string
+	DefaultOn   bool
 }
 
-func PositiveDuration(name, value string) (time.Duration, error) {
-	duration, err := time.ParseDuration(value)
-	if err != nil || duration <= 0 {
-		return 0, fmt.Errorf("%s must be a positive duration such as 30s, got %q", name, value)
+type Definition struct {
+	Metadata Metadata
+	New      func() *Capabilities
+}
+
+type Loaded struct {
+	Metadata Metadata
+	Config   config.PluginConfig
+	Instance *Capabilities
+	Enabled  bool
+}
+
+func (item Loaded) Scope(cfg config.Config, host config.Host) (Loaded, error) {
+	if !item.Enabled {
+		return item, nil
 	}
 
-	return duration, nil
+	id := item.Metadata.ID
+	local := cfg.HostPlugin(host, id)
+
+	enabled, explicit, err := local.Enabled()
+	switch {
+	case err != nil:
+		return item, err
+	case explicit && !enabled:
+		item.Enabled, item.Instance = false, nil
+	default:
+		if merged, ok := cfg.Plugin(id).Overlay(local); ok {
+			item.Config = merged
+		}
+	}
+
+	return item, nil
 }

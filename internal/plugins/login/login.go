@@ -5,6 +5,7 @@ import (
 	"os/exec"
 	"strings"
 
+	"github.com/Sn0wo2/sshw/internal/config"
 	"github.com/Sn0wo2/sshw/internal/plugin"
 	"github.com/Sn0wo2/sshw/internal/plugins/login/askpass"
 	"github.com/Sn0wo2/sshw/internal/utils"
@@ -15,11 +16,11 @@ type login struct{}
 func Definition() plugin.Definition {
 	return plugin.Definition{
 		Metadata: plugin.Metadata{ID: "login", Description: "Fill OpenSSH password and passphrase prompts", DefaultOn: true},
-		New:      func() any { return login{} },
+		New:      func() *plugin.Capabilities { return &plugin.Capabilities{Login: login{}} },
 	}
 }
 
-func (login) Rules(global, host plugin.Config) ([]plugin.CredentialRule, error) {
+func (login) Rules(global, host config.PluginConfig) ([]plugin.CredentialRule, error) {
 	return plugin.Rules[plugin.RuleConfig](global, host)
 }
 

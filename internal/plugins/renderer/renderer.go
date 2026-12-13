@@ -12,14 +12,15 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/Sn0wo2/sshw/internal/config"
 	"github.com/Sn0wo2/sshw/internal/plugin"
+	"github.com/Sn0wo2/sshw/internal/terminal"
+	"github.com/Sn0wo2/sshw/internal/utils"
 
 	"github.com/charmbracelet/x/ansi"
 )
 
-const rgbChannel = `(?:[0-9]{1,2}|1[0-9]{2}|2[0-4][0-9]|25[0-5])`
-
-var foregroundSGR = regexp.MustCompile(`\x1b\[(?:39|38;2;` + rgbChannel + `;` + rgbChannel + `;` + rgbChannel + `)m`)
+var foregroundSGR = regexp.MustCompile(`\x1b\[(?:39|38;2` + strings.Repeat(`;(?:[0-9]{1,2}|1[0-9]{2}|2[0-4][0-9]|25[0-5])`, 3) + `)m`)
 
 type Renderer struct {
 	output                     io.Writer
@@ -32,23 +33,20 @@ type Renderer struct {
 	dirty                      bool
 }
 
-func Definition() plugin.Definition {
-	return plugin.Definition{
-		Metadata: plugin.Metadata{ID: "renderer", Description: "Render terminal widgets"},
-		New:      func() any { return &Renderer{} },
+func (r *Renderer) Attach(cfg config.PluginConfig, output io.Writer, size terminal.Size) (time.Duration, error) {
+	if size.Height < 3 || size.Width < 2 {
+		return 0, nil
 	}
-}
 
-func (r *Renderer) Attach(cfg plugin.Config, output io.Writer) (time.Duration, error) {
 	settings := struct {
 		AllowSGR, Wrap           bool
 		Mode, Refresh, Separator string
 	}{Mode: "decstbm", Refresh: "1s", Separator: "  "}
-	if err := cfg.Decode(&settings); err != nil {
+	if err := config.DecodePlugin(cfg, &settings); err != nil {
 		return 0, err
 	}
 
-	refresh, err := plugin.PositiveDuration("plugin renderer: Refresh", settings.Refresh)
+	refresh, err := (utils.Duration{}).Positive("plugin renderer: Refresh", settings.Refresh)
 	if err != nil {
 		return 0, err
 	}
@@ -91,13 +89,14 @@ func (r *Renderer) Mount(id string) (plugin.Widget, error) {
 	return w, nil
 }
 
-func (r *Renderer) DrawFooter(width, height int) error {
-	if width < 2 || height < 2 {
-		return errors.New("renderer: terminal is too small")
-	}
-
+func (r *Renderer) Layout(size terminal.Size) (terminal.Size, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+
+	width, height := size.Width, size.Height
+	if height < 3 || width < 2 {
+		return size, r.reset(height)
+	}
 
 	var footer strings.Builder
 
@@ -115,7 +114,10 @@ func (r *Renderer) DrawFooter(width, height int) error {
 
 	text := footer.String()
 	if text == "" {
-		return r.reset(height)
+		err := r.reset(height)
+		size.Height -= r.rows
+
+		return size, err
 	}
 
 	lines := []string{text}
@@ -147,21 +149,16 @@ func (r *Renderer) DrawFooter(width, height int) error {
 	r.dirty = true
 	if _, err := io.WriteString(r.output, frame.String()); err != nil {
 		r.partialRows, r.partialHeight = max(oldRows, len(lines)), height
+		size.Height -= r.rows
 
-		return err
+		return size, err
 	}
 
 	r.partialRows, r.partialHeight = 0, 0
 	r.rows, r.height = len(lines), height
+	size.Height -= r.rows
 
-	return nil
-}
-
-func (r *Renderer) Rows() int {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	return r.rows
+	return size, nil
 }
 
 func (r *Renderer) Reset(height int) error {

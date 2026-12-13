@@ -6,23 +6,30 @@ import (
 	"fmt"
 	"os/exec"
 	"regexp"
-	"slices"
 	"time"
+
+	"github.com/Sn0wo2/sshw/internal/config"
+	"github.com/Sn0wo2/sshw/internal/utils"
 )
 
 type Authentication struct {
-	Login  Login
-	Prompt Prompt
+	Credentials CredentialLookup
+	Login       Login
+	Prompt      Prompt
+}
+
+type CredentialLookup interface {
+	Get(name string) ([]byte, error)
+	Source() string
 }
 
 type Login interface {
-	Rules(global, host Config) ([]CredentialRule, error)
+	Rules(global, host config.PluginConfig) ([]CredentialRule, error)
 	Configure(cmd *exec.Cmd, quiet bool, rules []CredentialRule, get func(string) ([]byte, error)) (func(), error)
 }
 
 type Prompt interface {
-	Rules(global, host Config) ([]CredentialRule, error)
-	Bind(quiet bool, rules []CredentialRule, get func(string) ([]byte, error)) PromptSession
+	Open(global, host config.PluginConfig, quiet bool, get func(string) ([]byte, error)) (session PromptSession, kinds []string, hasSecret bool, err error)
 }
 
 type PromptSession interface {
@@ -37,8 +44,114 @@ type CredentialRule struct {
 	Remaining   int
 	Expires     time.Time
 	Manual      bool
-	Hint        string
-	Triggers    []string
+}
+
+type HostAuthentication struct {
+	Prompt      PromptSession
+	explanation Explanation
+	login       Login
+	local       []CredentialRule
+	get         func(string) ([]byte, error)
+	quiet       bool
+}
+
+type Explanation struct {
+	Hostname         string   `json:"hostname"`
+	Rules            []string `json:"rules"`
+	CredentialSource string   `json:"credential_source,omitempty"`
+	HostKeyPolicy    string   `json:"host_key_policy,omitempty"`
+}
+
+func (auth Authentication) ForHost(host string, quiet bool, cfg config.Config) (*HostAuthentication, error) {
+	a := &HostAuthentication{explanation: Explanation{Hostname: host}, login: auth.Login, quiet: quiet}
+	if host == "" {
+		return a, nil
+	}
+
+	var source string
+	if auth.Credentials != nil {
+		a.get, source = auth.Credentials.Get, auth.Credentials.Source()
+	} else {
+		a.get = func(string) ([]byte, error) {
+			return nil, errors.New(`plugin "credential" is disabled`)
+		}
+	}
+
+	entry, err := cfg.MatchHost(host)
+	if err != nil {
+		return nil, err
+	}
+
+	var hasSecret bool
+
+	if auth.Login != nil {
+		if a.local, err = auth.Login.Rules(cfg.Plugin("login"), cfg.HostPlugin(entry, "login")); err != nil {
+			return nil, fmt.Errorf("login: %w", err)
+		}
+
+		for _, rule := range a.local {
+			if rule.Manual {
+				a.explanation.Rules = append(a.explanation.Rules, "login:manual")
+			} else {
+				a.explanation.Rules = append(a.explanation.Rules, "login:auto")
+				hasSecret = true
+			}
+		}
+	}
+
+	if auth.Prompt != nil {
+		session, kinds, promptHasSecret, err := auth.Prompt.Open(cfg.Plugin("prompt"), cfg.HostPlugin(entry, "prompt"), quiet, a.get)
+		if err != nil {
+			return nil, fmt.Errorf("prompt: %w", err)
+		}
+
+		a.Prompt = session
+		a.explanation.Rules = append(a.explanation.Rules, kinds...)
+		hasSecret = hasSecret || promptHasSecret
+	}
+
+	if hasSecret {
+		a.explanation.HostKeyPolicy = "openssh"
+		a.explanation.CredentialSource = source
+	}
+
+	return a, nil
+}
+
+func (a *HostAuthentication) DisableLogin() {
+	a.local = nil
+}
+
+func (a *HostAuthentication) CollectLogin(prompt string, scoped *HostAuthentication) {
+	if a == scoped {
+		for i := range a.local {
+			a.local[i].LoginPrompt = prompt
+		}
+
+		return
+	}
+
+	for _, rule := range scoped.local {
+		rule.LoginPrompt = prompt
+		a.local = append(a.local, rule)
+	}
+}
+
+func (a *HostAuthentication) ConfigureAskpass(cmd *exec.Cmd) (func(), error) {
+	for _, rule := range a.local {
+		if !rule.Manual {
+			return a.login.Configure(cmd, a.quiet, a.local, a.get)
+		}
+	}
+
+	return func() {}, nil
+}
+
+func (a *HostAuthentication) Explain() Explanation {
+	result := a.explanation
+	result.Rules = append([]string{}, result.Rules...)
+
+	return result
 }
 
 func (r CredentialRule) Active() bool {
@@ -72,7 +185,7 @@ func (r RuleConfig) Compile(defaultLimit int) (CredentialRule, error) {
 
 	rule := CredentialRule{Pattern: pattern, Name: r.Credential, Remaining: cmp.Or(r.Limit, defaultLimit), Manual: manual}
 	if r.Timeout != "" {
-		timeout, err := PositiveDuration("Timeout", r.Timeout)
+		timeout, err := (utils.Duration{}).Positive("Timeout", r.Timeout)
 		if err != nil {
 			return CredentialRule{}, err
 		}
@@ -84,16 +197,16 @@ func (r RuleConfig) Compile(defaultLimit int) (CredentialRule, error) {
 }
 
 func Rules[R interface {
-	Compile(defaultLimit int) (CredentialRule, error)
-}](global, host Config,
-) ([]CredentialRule, error) {
+	Compile(defaultLimit int) (T, error)
+}, T any](global, host config.PluginConfig,
+) ([]T, error) {
 	settings := struct {
 		DefaultLimit int
 		Rules        []R
 	}{DefaultLimit: 1}
 
 	var local struct{ Rules []R }
-	if enabled, err := DecodeScoped(global, host, &settings, &local); !enabled || err != nil {
+	if enabled, err := config.DecodeScopedPlugin(global, host, &settings, &local); !enabled || err != nil {
 		return nil, err
 	}
 
@@ -101,14 +214,16 @@ func Rules[R interface {
 		return nil, errors.New("DefaultLimit must be positive")
 	}
 
-	rules := make([]CredentialRule, 0, len(settings.Rules)+len(local.Rules))
-	for _, rule := range slices.Concat(settings.Rules, local.Rules) {
-		compiled, err := rule.Compile(settings.DefaultLimit)
-		if err != nil {
-			return nil, err
-		}
+	rules := make([]T, 0, len(settings.Rules)+len(local.Rules))
+	for _, group := range [...][]R{settings.Rules, local.Rules} {
+		for _, rule := range group {
+			compiled, err := rule.Compile(settings.DefaultLimit)
+			if err != nil {
+				return nil, err
+			}
 
-		rules = append(rules, compiled)
+			rules = append(rules, compiled)
+		}
 	}
 
 	return rules, nil

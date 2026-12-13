@@ -10,8 +10,6 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/Sn0wo2/sshw/internal/plugin"
-
 	"github.com/Sn0wo2/ordo"
 	"github.com/Sn0wo2/ordo/format"
 	"github.com/pelletier/go-toml/v2"
@@ -42,7 +40,9 @@ func Load() (Config, error) {
 	}
 
 	loader := ordo.Loader[Config]{Formats: []format.Format[Config]{
-		format.NewFormatter[Config]("TOML", []string{".toml"}, 0, decodeTOML, toml.Marshal),
+		format.NewFormatter[Config]("TOML", []string{".toml"}, 0, func(data []byte, dst any) error {
+			return toml.NewDecoder(bytes.NewReader(data)).DisallowUnknownFields().Decode(dst)
+		}, toml.Marshal),
 		format.JSON[Config](jsonOptions...),
 	}}
 
@@ -64,55 +64,25 @@ func Load() (Config, error) {
 	return *cfg, nil
 }
 
-func (c Config) Plugin(id string) plugin.Config {
-	return pluginConfig{id: id, format: c.format, settings: c.Plugins[id]}
+func (c Config) Plugin(id string) PluginConfig {
+	return PluginConfig{id: id, format: c.format, settings: c.Plugins[id]}
 }
 
-func (c Config) HostPlugin(host Host, id string) plugin.Config {
-	return pluginConfig{id: id, format: c.format, settings: host.Plugins[id]}
+func (c Config) HostPlugin(host Host, id string) PluginConfig {
+	return PluginConfig{id: id, format: c.format, settings: host.Plugins[id]}
 }
 
-func (c Config) ScopePlugin(host Host, item plugin.Loaded) (plugin.Loaded, error) {
-	if !item.Enabled {
-		return item, nil
-	}
-
-	id := item.Metadata.ID
-	local := pluginConfig{id: id, format: c.format, settings: host.Plugins[id]}
-
-	enabled, explicit, err := local.Enabled()
-
-	switch {
-	case err != nil:
-		return item, err
-	case explicit && !enabled:
-		item.Enabled, item.Instance = false, nil
-	case len(local.settings) != 0:
-		settings := make(map[string]any, len(c.Plugins[id])+len(local.settings))
-		maps.Copy(settings, c.Plugins[id])
-		maps.Copy(settings, local.settings)
-		local.settings = settings
-		item.Config = local
-	}
-
-	return item, nil
-}
-
-func decodeTOML(data []byte, dst any) error {
-	return toml.NewDecoder(bytes.NewReader(data)).DisallowUnknownFields().Decode(dst)
-}
-
-type pluginConfig struct {
+type PluginConfig struct {
 	id       string
 	format   string
 	settings map[string]any
 }
 
-func (c pluginConfig) Enabled() (bool, bool, error) {
+func (c PluginConfig) Enabled() (enabled, explicit bool, err error) {
 	value, upper := c.settings["Enabled"]
 
-	lower, hasLower := c.settings["enabled"]
-	if !upper && !hasLower {
+	lower, lowerSet := c.settings["enabled"]
+	if !upper && !lowerSet {
 		return false, false, nil
 	}
 
@@ -121,17 +91,36 @@ func (c pluginConfig) Enabled() (bool, bool, error) {
 	}
 
 	enabled, ok := value.(bool)
-	if !ok || upper && hasLower {
+	if !ok || upper && lowerSet {
 		return false, false, fmt.Errorf("plugin %q needs a single boolean Enabled field", c.id)
 	}
 
 	return enabled, true, nil
 }
 
-func (c pluginConfig) Decode(dst any) error {
-	settings := maps.Clone(c.settings)
-	delete(settings, "Enabled")
-	delete(settings, "enabled")
+func (c PluginConfig) Overlay(local PluginConfig) (PluginConfig, bool) {
+	if len(local.settings) == 0 {
+		return c, false
+	}
+
+	settings := make(map[string]any, len(c.settings)+len(local.settings))
+	maps.Copy(settings, c.settings)
+	maps.Copy(settings, local.settings)
+	local.settings = settings
+
+	return local, true
+}
+
+func DecodePlugin[T any](c PluginConfig, dst *T) error {
+	settings := c.settings
+	_, upper := settings["Enabled"]
+
+	_, lower := settings["enabled"]
+	if upper || lower {
+		settings = maps.Clone(settings)
+		delete(settings, "Enabled")
+		delete(settings, "enabled")
+	}
 
 	if len(settings) == 0 {
 		return nil
@@ -147,7 +136,7 @@ func (c pluginConfig) Decode(dst any) error {
 			err = jsonv2.Unmarshal(data, dst, jsonOptions...)
 		}
 	} else if data, err = toml.Marshal(settings); err == nil {
-		err = decodeTOML(data, dst)
+		err = toml.NewDecoder(bytes.NewReader(data)).DisallowUnknownFields().Decode(dst)
 	}
 
 	if err != nil {
@@ -155,4 +144,16 @@ func (c pluginConfig) Decode(dst any) error {
 	}
 
 	return nil
+}
+
+func DecodeScopedPlugin[G, H any](global, host PluginConfig, settings *G, local *H) (bool, error) {
+	if enabled, explicit, err := host.Enabled(); err != nil || explicit && !enabled {
+		return false, err
+	}
+
+	if err := DecodePlugin(global, settings); err != nil {
+		return false, err
+	}
+
+	return true, DecodePlugin(host, local)
 }
