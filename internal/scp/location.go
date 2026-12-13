@@ -65,16 +65,3 @@ func remoteLocation(authority, path string, bracketed bool) (location, error) {
 
 	return l, nil
 }
-
-func remotePath(p string) (string, error) {
-	switch {
-	case p == "" || p == "~":
-		return ".", nil
-	case strings.HasPrefix(p, "~/"):
-		return "./" + p[2:], nil
-	case strings.HasPrefix(p, "~"):
-		return "", fmt.Errorf("remote path %q: ~user paths are not supported in transfer mode", p)
-	default:
-		return p, nil
-	}
-}

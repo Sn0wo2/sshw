@@ -2,14 +2,13 @@ package scp
 
 import (
 	"bytes"
-	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -17,24 +16,9 @@ import (
 	"github.com/Sn0wo2/sshw/internal/config"
 	"github.com/Sn0wo2/sshw/internal/plugin"
 	"github.com/Sn0wo2/sshw/internal/ssh"
-	"github.com/Sn0wo2/sshw/internal/utils"
 
 	"github.com/pkg/sftp"
 )
-
-const programEnv = "SSHW_INTERNAL_SCP"
-
-type Environment struct {
-	SSHPath func(host string) (string, error)
-	Load    func() (plugin.Authentication, config.Config, error)
-	Quiet   bool
-}
-
-type Program struct {
-	SSH   string `json:"ssh,omitempty"`
-	Sudo  string `json:"sudo,omitempty"`
-	Quiet bool   `json:"quiet,omitempty"`
-}
 
 type remote struct {
 	executable string
@@ -49,84 +33,8 @@ type remote struct {
 }
 
 type process struct {
-	stdin   io.WriteCloser
-	wait    func() error
-	release func() bool
-}
-
-func LoadProgram() (*Program, error) {
-	spec, ok := os.LookupEnv(programEnv)
-	if !ok {
-		return nil, nil //nolint:nilnil // no scp program request is pending.
-	}
-
-	_ = os.Unsetenv(programEnv)
-
-	p := &Program{}
-	if err := json.Unmarshal([]byte(spec), p); err != nil {
-		return nil, fmt.Errorf("invalid %s: %w", programEnv, err)
-	}
-
-	return p, nil
-}
-
-func (p *Program) Run(args []string, env Environment) (int, error) {
-	host, index := ssh.Arguments(args).Destination()
-	if host == "" {
-		return 1, fmt.Errorf("unexpected scp SSH arguments %q", args)
-	}
-
-	executable, err := env.SSHPath(host)
-	if err != nil {
-		return 1, err
-	}
-
-	auth, cfg, err := env.Load()
-	if err != nil {
-		return 1, err
-	}
-
-	r := &remote{executable: cmp.Or(executable, "ssh"), host: host, quiet: p.Quiet || env.Quiet, auth: auth, cfg: cfg}
-
-	if p.Sudo == "" {
-		cmd := exec.Command(r.executable, args...) //nolint:gosec // G204: runs the selected OpenSSH client for scp.
-
-		_, stop, err := ssh.Configure(context.Background(), cmd, r.quiet, r.auth, r.cfg)
-		if err != nil {
-			return 1, err
-		}
-
-		defer stop()
-
-		return ssh.RunNative(cmd)
-	}
-
-	r.sudo = newSudo(p.Sudo)
-
-	cmd := exec.Command(r.executable, sudoArgs(args, index, r.sudo)...) //nolint:gosec // G204: runs the selected OpenSSH client for scp.
-	cmd.Stdout = os.Stdout
-
-	proc, err := r.start(context.Background(), cmd, os.Stderr)
-	if err != nil {
-		return 1, err
-	}
-
-	go func() {
-		_, _ = io.Copy(proc.stdin, os.Stdin)
-		_ = proc.stdin.Close()
-	}()
-
-	return utils.ExitCode(proc.wait())
-}
-
-func sudoArgs(args []string, index int, s *sudo) []string {
-	options, script := slices.Clone(args[:index]), strings.Join(args[index+1:], " ")
-	if i := slices.Index(options, "-s"); i >= 0 {
-		options = slices.Delete(options, i, i+1)
-		script = sftpServerScript
-	}
-
-	return append(options, args[index], s.command(script))
+	*ssh.Execution
+	stdin io.WriteCloser
 }
 
 func (r *remote) command(subsystem bool, remoteCommand string) *exec.Cmd {
@@ -142,15 +50,8 @@ func (r *remote) command(subsystem bool, remoteCommand string) *exec.Cmd {
 }
 
 func (r *remote) start(ctx context.Context, cmd *exec.Cmd, errOut io.Writer) (*process, error) {
-	rules, stop, err := ssh.Configure(ctx, cmd, r.quiet, r.auth, r.cfg)
+	execution, err := ssh.Prepare(ctx, cmd, r.quiet, r.auth, r.cfg)
 	if err != nil {
-		return nil, err
-	}
-
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		stop()
-
 		return nil, err
 	}
 
@@ -158,7 +59,7 @@ func (r *remote) start(ctx context.Context, cmd *exec.Cmd, errOut io.Writer) (*p
 
 	if cmd.Stderr = errOut; r.sudo != nil {
 		if reader, writer, err = os.Pipe(); err != nil {
-			stop()
+			execution.Close()
 
 			return nil, err
 		}
@@ -166,7 +67,24 @@ func (r *remote) start(ctx context.Context, cmd *exec.Cmd, errOut io.Writer) (*p
 		cmd.Stderr = writer
 	}
 
-	err = r.launch(cmd)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		execution.Close()
+
+		if reader != nil {
+			_ = reader.Close()
+			_ = writer.Close()
+		}
+
+		return nil, err
+	}
+
+	var start func(*exec.Cmd) error
+	if r.interrupts != nil {
+		start = func(cmd *exec.Cmd) error { return startShielded(cmd, r.interrupts) }
+	}
+
+	err = execution.Start(start)
 
 	if writer != nil {
 		_ = writer.Close()
@@ -177,29 +95,132 @@ func (r *remote) start(ctx context.Context, cmd *exec.Cmd, errOut io.Writer) (*p
 			_ = reader.Close()
 		}
 
-		stop()
-
 		return nil, err
 	}
 
-	proc := &process{stdin: stdin, release: context.AfterFunc(ctx, func() { _ = cmd.Process.Kill() })}
-	proc.wait = func() error {
-		defer stop()
-
-		return cmd.Wait()
-	}
-
+	proc := &process{Execution: execution, stdin: stdin}
 	if r.sudo == nil {
 		return proc, nil
 	}
 
-	rest, err := r.sudo.handshake(reader, stdin, errOut, rules)
-	if err != nil {
-		proc.release()
+	var rest io.Reader
 
+	ready, prefix := []byte(r.sudo.prefix()+"ready\n"), []byte(r.sudo.prefix())
+
+	var (
+		buf     []byte
+		sent    []byte
+		attempt int
+	)
+
+	chunk := make([]byte, 4096)
+
+handshake:
+	for {
+		n, rerr := reader.Read(chunk)
+		buf = append(buf, chunk[:n]...)
+
+		for {
+			if i := bytes.Index(buf, ready); i >= 0 {
+				_, _ = errOut.Write(buf[:i])
+
+				if sent != nil {
+					r.sudo.mu.Lock()
+					clear(r.sudo.cached)
+					r.sudo.cached = bytes.Clone(sent)
+					r.sudo.mu.Unlock()
+				}
+
+				rest = io.MultiReader(bytes.NewReader(bytes.Clone(buf[i+len(ready):])), reader)
+
+				break handshake
+			}
+
+			var (
+				pstart, pend int
+				pok          bool
+			)
+
+			if i := bytes.Index(buf, prefix); i >= 0 {
+				end := bytes.Index(buf[i:], []byte(": "))
+
+				pstart, pend, pok = i, i+end+2, end >= 0
+			} else {
+				begin := bytes.LastIndexByte(buf, '\n') + 1
+
+				pstart, pend, pok = begin, len(buf), regexp.MustCompile(`(?i)password[^\n]*:\s*$`).Match(buf[begin:])
+			}
+
+			if !pok {
+				break
+			}
+
+			_, _ = errOut.Write(buf[:pstart])
+			prompt := strings.TrimPrefix(string(buf[pstart:pend]), string(prefix))
+			buf = buf[pend:]
+
+			clear(sent)
+
+			var (
+				secret []byte
+				aerr   error
+			)
+
+			r.sudo.mu.Lock()
+			if attempt == 0 && r.sudo.cached != nil {
+				secret = bytes.Clone(r.sudo.cached)
+			} else {
+				clear(r.sudo.cached)
+				r.sudo.cached = nil
+				secret, aerr = r.sudo.ask(prompt, execution.Prompt)
+			}
+			r.sudo.mu.Unlock()
+
+			if aerr != nil {
+				err = fmt.Errorf("sudo: %w", aerr)
+
+				break handshake
+			}
+
+			attempt++
+			sent = secret
+
+			line := append(bytes.Clone(secret), '\n')
+			_, werr := stdin.Write(line)
+
+			clear(line)
+
+			if werr != nil {
+				err = fmt.Errorf("sudo: %w", werr)
+
+				break handshake
+			}
+		}
+
+		if len(buf) > 64<<10 {
+			err = errors.New("sudo: unexpected output before the remote side started")
+
+			break
+		}
+
+		if rerr != nil {
+			message := strings.TrimSpace(string(bytes.ReplaceAll(buf, prefix, nil)))
+			if message == "" {
+				message = "remote side exited before sudo finished"
+			}
+
+			err = fmt.Errorf("sudo: %s", message)
+
+			break
+		}
+	}
+
+	clear(sent)
+
+	if err != nil {
 		_ = cmd.Process.Kill()
 		_ = reader.Close()
-		_ = proc.wait()
+		_ = proc.Wait()
 
 		return nil, err
 	}
@@ -210,75 +231,6 @@ func (r *remote) start(ctx context.Context, cmd *exec.Cmd, errOut io.Writer) (*p
 	}()
 
 	return proc, nil
-}
-
-func (r *remote) launch(cmd *exec.Cmd) error {
-	if r.interrupts == nil {
-		return cmd.Start()
-	}
-
-	return startShielded(cmd, r.interrupts)
-}
-
-func (r *remote) dial(ctx context.Context) (*sftp.Client, func() error, error) {
-	cmd := r.command(true, "sftp")
-	if r.sudo != nil {
-		cmd = r.command(false, r.sudo.command(sftpServerScript))
-	}
-
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, nil, err
-	}
-
-	proc, err := r.start(ctx, cmd, os.Stderr)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	client, err := sftp.NewClientPipe(stdout, proc.stdin, r.sftp...)
-
-	proc.release()
-
-	if err != nil {
-		_ = proc.stdin.Close()
-
-		return nil, nil, errors.Join(fmt.Errorf("SFTP session: %w", err), proc.wait())
-	}
-
-	return client, func() error {
-		_ = client.Close()
-
-		return proc.wait()
-	}, nil
-}
-
-func (r *remote) run(ctx context.Context, command string) error {
-	if r.sudo != nil {
-		command = r.sudo.command(command)
-	}
-
-	var output lockedBuffer
-
-	cmd := r.command(false, command)
-	cmd.Stdout = &output
-
-	proc, err := r.start(ctx, cmd, &output)
-	if err != nil {
-		return err
-	}
-
-	_ = proc.stdin.Close()
-
-	err = proc.wait()
-
-	proc.release()
-
-	if err != nil {
-		return fmt.Errorf("%w: %s", err, strings.TrimSpace(output.String()))
-	}
-
-	return nil
 }
 
 type lockedBuffer struct {
@@ -295,11 +247,4 @@ func (b *lockedBuffer) Write(p []byte) (int, error) {
 	}
 
 	return b.buf.Write(p)
-}
-
-func (b *lockedBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	return b.buf.String()
 }

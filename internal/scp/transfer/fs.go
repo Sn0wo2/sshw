@@ -1,12 +1,12 @@
-package scp
+package transfer
 
 import (
-	"errors"
 	"io"
 	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/pkg/sftp"
@@ -32,33 +32,13 @@ type fileSystem interface {
 }
 
 type endpoint struct {
-	fs      fileSystem
-	label   string
-	remote  bool
-	readDir func(name string) ([]fs.FileInfo, error)
-	glob    func(pattern string) ([]string, error)
-}
-
-func localEndpoint() endpoint {
-	return endpoint{fs: localFS{}, readDir: func(name string) ([]fs.FileInfo, error) {
-		entries, err := os.ReadDir(name)
-		infos := make([]fs.FileInfo, 0, len(entries))
-
-		for _, entry := range entries {
-			info, ierr := entry.Info()
-			if ierr != nil {
-				return nil, ierr
-			}
-
-			infos = append(infos, info)
-		}
-
-		return infos, err
-	}}
-}
-
-func remoteEndpoint(client *sftp.Client, label string) endpoint {
-	return endpoint{fs: remoteFS{client}, label: label, remote: true, readDir: client.ReadDir, glob: client.Glob}
+	fs       fileSystem
+	label    string
+	remote   bool
+	readDir  func(name string) ([]fs.FileInfo, error)
+	lstat    func(name string) (fs.FileInfo, error)
+	readLink func(name string) (string, error)
+	resolve  func(name string) (string, error)
 }
 
 func (e endpoint) join(elem ...string) string {
@@ -69,12 +49,37 @@ func (e endpoint) join(elem ...string) string {
 	return filepath.Join(elem...)
 }
 
-func (e endpoint) dir(name string) string {
-	if e.remote {
-		return path.Dir(name)
+func (e endpoint) child(parent, name string) string {
+	if parent == "" {
+		return name
 	}
 
-	return filepath.Dir(name)
+	if strings.HasSuffix(parent, "/") || !e.remote && os.IsPathSeparator(parent[len(parent)-1]) {
+		return parent + name
+	}
+
+	if e.remote {
+		return parent + "/" + name
+	}
+
+	if filepath.VolumeName(parent) == parent && strings.HasSuffix(parent, ":") {
+		return parent + name
+	}
+
+	return parent + string(os.PathSeparator) + name
+}
+
+func (e endpoint) dir(name string) string {
+	separators, volume := "/", ""
+	if !e.remote {
+		separators, volume = "/"+string(os.PathSeparator), filepath.VolumeName(name)
+	}
+
+	if i := strings.LastIndexAny(name[len(volume):], separators); i >= 0 {
+		return name[:len(volume)+i+1]
+	}
+
+	return volume + "."
 }
 
 func (e endpoint) base(name string) string {
@@ -92,12 +97,12 @@ type localFS struct{}
 func (localFS) Stat(name string) (fs.FileInfo, error) { return os.Stat(name) }
 
 func (localFS) OpenFile(name string, flag int) (file, error) {
-	return os.OpenFile(name, flag, 0o600) //nolint:gosec // G304: copies user-selected paths.
+	return os.OpenFile(name, flag, 0o600) //nolint:gosec
 }
 
-func (localFS) Mkdir(name string) error { return os.Mkdir(name, 0o777) } //nolint:gosec // G301: the umask applies, as with scp.
+func (localFS) Mkdir(name string) error { return os.Mkdir(name, 0o777) } //nolint:gosec
 
-func (localFS) MkdirAll(name string) error { return os.MkdirAll(name, 0o777) } //nolint:gosec // G301: the umask applies, as with scp.
+func (localFS) MkdirAll(name string) error { return os.MkdirAll(name, 0o777) } //nolint:gosec
 
 func (localFS) Remove(name string) error { return os.Remove(name) }
 
@@ -120,10 +125,6 @@ func (r remoteFS) OpenFile(name string, flag int) (file, error) { return r.Clien
 func (r remoteFS) Rename(oldname, newname string) error {
 	if _, ok := r.HasExtension("posix-rename@openssh.com"); ok {
 		return r.PosixRename(oldname, newname)
-	}
-
-	if err := r.Remove(newname); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return err
 	}
 
 	return r.Client.Rename(oldname, newname)
