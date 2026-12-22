@@ -13,23 +13,41 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Sn0wo2/sshw/internal/config"
-	"github.com/Sn0wo2/sshw/internal/plugin"
 	"github.com/Sn0wo2/sshw/internal/terminal"
+	"github.com/veynu/nodus"
+	"github.com/veynu/nodus/lifecycle"
 )
 
+type SessionEventKind string
+
+const (
+	SessionStarted  SessionEventKind = "start"
+	SessionAttached SessionEventKind = "attach"
+)
+
+type SessionEvent struct {
+	Kind SessionEventKind
+	ID   string
+}
+
+type Connected struct {
+	*nodus.Context
+	Destination, Mux string
+}
+type Output struct {
+	Source *Managed
+	Data   []byte
+}
 type Managed struct {
-	mu          sync.Mutex
-	session     *terminalSession
-	size        terminal.Size
-	reconnect   bool
-	stop        context.CancelFunc
-	stdoutMu    sync.Mutex
-	subscribers map[*Subscription]struct{}
+	mu        sync.Mutex
+	session   *terminalSession
+	size      terminal.Size
+	reconnect bool
+
 	args        Arguments
 	controlPath string
 	path        string
-	lifetime    context.Context
+	lifetime    *nodus.Context
 	code        int
 	err         error
 }
@@ -46,12 +64,15 @@ var transportFailure = regexp.MustCompile(`(?m)(?:^|[\r\n])(?:` +
 	`mux_client_read_packet: read header failed: (?:Broken pipe|Connection reset by peer)|Control master terminated unexpectedly)` +
 	`)\r*$`)
 
-func (args Arguments) Start(ctx context.Context, executable string, size terminal.Size, stdout io.Writer, ready <-chan struct{}, quiet bool, auth plugin.Authentication, cfg config.Config, reconnect Reconnect, shell Arguments, controlPath string) (*Managed, error) {
-	ctx, stop := context.WithCancel(ctx)
+func (args Arguments) Start(ctx *nodus.Context, size terminal.Size, stdout io.Writer, ready <-chan struct{}, shell Arguments, controlPath string) (*Managed, error) {
+	ctx = ctx.Fork()
+	executable := ctx.LookupOr(Binary, "ssh")
+	reconnect, _ := ctx.Lookup(Mode)
+
 	spawn := func(size terminal.Size) (*terminalSession, *Execution, error) {
 		cmd := exec.Command(executable, shell...) //nolint:gosec // G204: runs the selected OpenSSH client.
 
-		execution, err := Prepare(ctx, cmd, quiet, auth, cfg)
+		execution, err := Prepare(ctx, cmd)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -62,7 +83,7 @@ func (args Arguments) Start(ctx context.Context, executable string, size termina
 			return nil, nil, err
 		}
 
-		session, err := startTerminal(cmd, size, execution.Prompt, stdout, true)
+		session, err := startTerminal(ctx, cmd, size, execution.Prompt, stdout, true)
 		if err != nil {
 			execution.Close()
 		}
@@ -72,47 +93,27 @@ func (args Arguments) Start(ctx context.Context, executable string, size termina
 
 	session, execution, err := spawn(size)
 	if err != nil {
-		stop()
+		ctx.Stop(err)
 
 		return nil, err
 	}
 
-	lifetime, cancel := context.WithCancel(context.Background())
 	s := &Managed{
-		session: session, subscribers: make(map[*Subscription]struct{}),
-		args: args, controlPath: controlPath, path: execution.cmd.Path, lifetime: lifetime,
-		size: size, reconnect: reconnect != "", stop: stop,
+		session: session,
+		args:    args, controlPath: controlPath, path: execution.cmd.Path, lifetime: ctx,
+		size: size, reconnect: reconnect != "",
 	}
 
-	go func() {
+	if err := ctx.Go(func(_ context.Context) error {
 		select {
 		case <-ready:
 		case <-ctx.Done():
-		}
-
-		publish := func(p []byte) {
-			s.stdoutMu.Lock()
-			defer s.stdoutMu.Unlock()
-
-			for sub := range s.subscribers {
-				if len(sub.chunks) == cap(sub.chunks) {
-					sub.lagged.Store(true)
-					delete(s.subscribers, sub)
-					close(sub.chunks)
-
-					continue
-				}
-
-				sub.chunks <- bytes.Clone(p)
-			}
 		}
 
 		const retries = 4
 
 		for attempt := 0; ; attempt++ {
 			var tail []byte
-
-			stopWhenCanceled := context.AfterFunc(ctx, func() { _ = session.pty.Stop() })
 
 			s.code, s.err = session.drain(func(p []byte) {
 				if reconnect != "" {
@@ -126,10 +127,8 @@ func (args Arguments) Start(ctx context.Context, executable string, size termina
 					tail = append(tail, chunk...)
 				}
 
-				publish(p)
+				_ = ctx.Emit(Output{Source: s, Data: p})
 			})
-
-			stopWhenCanceled()
 
 			s.mu.Lock()
 			s.session = nil
@@ -153,7 +152,7 @@ func (args Arguments) Start(ctx context.Context, executable string, size termina
 			delay := time.Second << attempt
 			message := fmt.Appendf(nil, "\r\nsshw: SSH connection lost; reconnecting in %s (%d/%d). Input is discarded; Ctrl+] cancels.\r\n", delay, attempt+1, retries)
 			_, _ = stdout.Write(message)
-			publish(message)
+			_ = ctx.Emit(Output{Source: s, Data: message})
 
 			select {
 			case <-ctx.Done():
@@ -189,21 +188,56 @@ func (args Arguments) Start(ctx context.Context, executable string, size termina
 			s.code, s.err = 130, nil
 		}
 
-		stop()
-		s.stdoutMu.Lock()
-		for sub := range s.subscribers {
-			close(sub.chunks)
-		}
+		ctx.Stop(nil)
 
-		s.subscribers = nil
-		s.stdoutMu.Unlock()
-		cancel()
-	}()
+		return nil
+	}); err != nil {
+		_ = session.pty.Stop()
+		_, _ = session.pty.Drain(func([]byte) error { return nil })
+		_ = session.pty.Close()
+		execution.Close()
+		ctx.Stop(err)
+
+		return nil, err
+	}
 
 	return s, nil
 }
 
-func (s *Managed) Stdin() io.WriteCloser { return s }
+func (s *Managed) SubscribeStdout() (<-chan []byte, io.Closer, error) {
+	ctx := s.lifetime.Fork()
+	chunks := make(chan []byte, 33)
+
+	if _, err := ctx.Register(lifecycle.CloseFunc(func() error {
+		close(chunks)
+		return nil
+	})); err != nil {
+		return nil, nil, err
+	}
+
+	lagged := false
+
+	_, err := ctx.Listen(func(out Output) error {
+		if out.Source == s && !lagged {
+			if len(chunks) == cap(chunks)-1 {
+				lagged = true
+
+				chunks <- nil
+			} else {
+				chunks <- bytes.Clone(out.Data)
+			}
+		}
+
+		return nil
+	})
+	if err != nil {
+		ctx.Stop(err)
+
+		return nil, nil, err
+	}
+
+	return chunks, ctx, nil
+}
 
 func (s *Managed) Write(p []byte) (int, error) {
 	s.mu.Lock()
@@ -226,8 +260,11 @@ func (s *Managed) Write(p []byte) (int, error) {
 
 func (s *Managed) Close() error {
 	if s.reconnect {
-		return s.Stop()
+		s.Stop()
+
+		return nil
 	}
+
 	s.mu.Lock()
 	session := s.session
 	s.mu.Unlock()
@@ -237,20 +274,6 @@ func (s *Managed) Close() error {
 	}
 
 	return session.Send([]byte{4})
-}
-
-func (s *Managed) SubscribeStdout() *Subscription {
-	s.stdoutMu.Lock()
-	defer s.stdoutMu.Unlock()
-
-	sub := &Subscription{source: s, chunks: make(chan []byte, 32)}
-	if s.subscribers == nil {
-		close(sub.chunks)
-	} else {
-		s.subscribers[sub] = struct{}{}
-	}
-
-	return sub
 }
 
 func (s *Managed) Resize(size terminal.Size) error {
@@ -270,22 +293,12 @@ func (s *Managed) Resize(size terminal.Size) error {
 	return nil
 }
 
-func (s *Managed) Stop() error {
-	s.stop()
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *Managed) Stop() { s.lifetime.Stop(context.Canceled) }
 
-	if s.session == nil {
-		return nil
-	}
-
-	return s.session.pty.Stop()
-}
-
-func (s *Managed) Done() <-chan struct{} { return s.lifetime.Done() }
+func (s *Managed) Done() <-chan struct{} { return s.lifetime.Closed() }
 
 func (s *Managed) Wait() (int, error) {
-	<-s.lifetime.Done()
+	<-s.lifetime.Closed()
 
 	return s.code, s.err
 }

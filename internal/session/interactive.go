@@ -9,26 +9,36 @@ import (
 	"os/exec"
 	"os/signal"
 	"runtime"
-	"sync"
 	"syscall"
 	"time"
 
+	"github.com/Sn0wo2/sshw/internal/utils"
+
 	"github.com/Sn0wo2/sshw/internal/config"
-	"github.com/Sn0wo2/sshw/internal/plugin"
+
+	"github.com/Sn0wo2/sshw/internal/plugins/renderer"
 	"github.com/Sn0wo2/sshw/internal/ssh"
 	"github.com/Sn0wo2/sshw/internal/terminal"
+	"github.com/veynu/nodus"
+	"github.com/veynu/nodus/lifecycle"
 
 	"github.com/Sn0wo2/caelum"
 )
 
 //nolint:maintidx // single-use helpers are inlined into this entry point.
-func RunInteractive(args ssh.Arguments, executable string, quiet bool, auth plugin.Authentication, cfg config.Config, view, footer, hook plugin.Loaded, reconnect ssh.Reconnect) (int, error) {
-	signals := context.Background()
+func RunInteractive(app *nodus.Context) (int, error) {
+	args := ssh.Arguments(app.LookupOr(config.Args, nil))
+	executable := app.LookupOr(ssh.Binary, "ssh")
+	reconnect, _ := app.Lookup(ssh.Mode)
+
+	signals := app.Fork()
+	defer func() { _ = signals.Close() }()
+
 	if reconnect != "" {
-		ctx, stop := signal.NotifyContext(signals, os.Interrupt, syscall.SIGTERM)
+		ctx, stop := signal.NotifyContext(app, os.Interrupt, syscall.SIGTERM)
 		defer stop()
 
-		signals = ctx
+		defer context.AfterFunc(ctx, func() { signals.Stop(ctx.Err()) })()
 	}
 
 	shell, controlPath, err := args.Shell(signals, executable, reconnect)
@@ -40,10 +50,24 @@ func RunInteractive(args ssh.Arguments, executable string, quiet bool, auth plug
 		return 1, err
 	}
 
+	load, err := app.Require[config.Activate]()
+	if err != nil {
+		return 1, err
+	}
+
+	wanted := []string{"credential", "login", "prompt"}
+	if shell != nil {
+		wanted = append(wanted, "renderer", "bar", "hooks")
+	}
+
+	if err := load(wanted...); err != nil {
+		return 1, err
+	}
+
 	if shell == nil {
 		cmd := exec.Command(executable, args...) //nolint:gosec // G204: runs the selected OpenSSH client.
 
-		execution, err := ssh.Prepare(context.Background(), cmd, quiet, auth, cfg)
+		execution, err := ssh.Prepare(signals, cmd)
 		if err != nil {
 			return 1, err
 		}
@@ -53,17 +77,12 @@ func RunInteractive(args ssh.Arguments, executable string, quiet bool, auth plug
 
 	destination, index := args.Destination()
 
+	cfg, err := app.Require[config.Config]()
+	if err != nil {
+		return 1, err
+	}
+
 	host, err := cfg.MatchHost(destination)
-	if err != nil {
-		return 1, err
-	}
-
-	view, err = view.Scope(cfg, host)
-	if err != nil {
-		return 1, err
-	}
-
-	footer, err = footer.Scope(cfg, host)
 	if err != nil {
 		return 1, err
 	}
@@ -71,40 +90,43 @@ func RunInteractive(args ssh.Arguments, executable string, quiet bool, auth plug
 	size := terminal.CurrentSize()
 	refresh := 250 * time.Millisecond
 
-	var (
-		render plugin.Display
-		bar    plugin.Footer
-	)
+	ctx := app.Branch().With(config.CurrentHost, host)
+	defer func() { _ = ctx.Close() }()
 
-	if view.Instance != nil && view.Instance.Display != nil {
-		interval, err := view.Instance.Display.Attach(view.Config, os.Stdout, size)
+	if err := ctx.Join(app, nodus.SelectService[config.Config](), nodus.SelectService[*renderer.Renderer](),
+		nodus.SelectEvent[renderer.Attached](), nodus.SelectEvent[ssh.Connected]()); err != nil {
+		return 1, err
+	}
+
+	render, active := ctx.Get[*renderer.Renderer]()
+	if active {
+		interval, err := render.Attach(ctx, os.Stdout, size)
 		if err != nil {
 			return 1, err
 		}
 
 		if interval > 0 {
-			render, refresh = view.Instance.Display, interval
-			if footer.Instance != nil && footer.Instance.Footer != nil {
-				bar = footer.Instance.Footer
-				if err := bar.Configure(footer.Config); err != nil {
-					return 1, err
-				}
-			}
+			refresh = interval
+		} else {
+			render = nil
 		}
 	}
 
-	restore, err := terminal.Raw()
-	if err != nil {
+	if err := ctx.Emit(renderer.Attached{Context: ctx, Active: render != nil}); err != nil {
 		return 1, err
 	}
 
-	defer restore()
+	if err := terminal.Raw(ctx); err != nil {
+		return 1, err
+	}
 
 	var stdout io.Writer = os.Stdout
 	if render != nil {
 		stdout = render
 
-		defer func() { _ = render.Reset(terminal.CurrentSize().Height) }()
+		if _, err := ctx.Register(lifecycle.CloseFunc(func() error { return render.Reset(terminal.CurrentSize().Height) })); err != nil {
+			return 1, err
+		}
 
 		size, err = render.Layout(size)
 		if err != nil {
@@ -114,7 +136,7 @@ func RunInteractive(args ssh.Arguments, executable string, quiet bool, auth plug
 
 	ready := make(chan struct{})
 
-	s, err := args.Start(signals, executable, size, stdout, ready, quiet, auth, cfg, reconnect, shell, controlPath)
+	s, err := args.Start(signals, size, stdout, ready, shell, controlPath)
 	if err != nil {
 		if signals.Err() != nil {
 			return 130, nil
@@ -124,48 +146,36 @@ func RunInteractive(args ssh.Arguments, executable string, quiet bool, auth plug
 	}
 
 	mux := "-"
-	ctx, cancel := context.WithCancel(context.Background())
 
-	var (
-		input      io.Writer = s.Stdin()
-		sharing    *share
-		collection sync.WaitGroup
-	)
+	if _, err := ctx.Provide(s); err != nil {
+		close(ready)
 
-	defer func() {
-		cancel()
-		collection.Wait()
-	}()
-	{
-		key, exec := s.SharedExec()
-		if key != "" {
-			sum := sha256.Sum256([]byte(key))
-			mux = hex.EncodeToString(sum[:8])
-		}
+		s.Stop()
+		<-s.Done()
 
-		var notify func(plugin.SessionEvent)
+		return 1, err
+	}
 
-		if hook.Instance != nil && hook.Instance.Hooks != nil {
-			callback, err := hook.Instance.Hooks.BindSession(ctx, hook.Config, cfg.HostPlugin(host, hook.Metadata.ID), mux, args[index], s.Exec)
-			if err != nil {
-				_ = caelum.Warn("session hooks disabled", caelum.Err(err))
-			} else {
-				notify = callback
-			}
-		}
+	var input io.Writer = s
 
-		sharing, err = start(s, stdout, args[index], mux, notify)
-		if err != nil {
-			_ = caelum.Warn("local session unavailable", caelum.Err(err))
-		} else {
-			defer sharing.close()
+	key, _ := s.SharedExec()
+	if key != "" {
+		sum := sha256.Sum256([]byte(key))
+		mux = hex.EncodeToString(sum[:8])
+	}
 
-			input = sharing
-		}
+	connected := ssh.Connected{Context: ctx, Destination: args[index], Mux: mux}
+	if err := ctx.Emit(connected); err != nil {
+		_ = utils.HandleError(ctx, utils.WarningError{Message: "session plugin failed", Fields: []caelum.Field{caelum.Err(err)}})
+	}
 
-		if bar != nil {
-			collection.Go(func() { bar.Collect(ctx, render, key, exec) })
-		}
+	sharing, err := start(connected, stdout)
+	if err != nil {
+		_ = utils.HandleError(ctx, utils.WarningError{Message: "local session unavailable", Fields: []caelum.Field{caelum.Err(err)}})
+	} else {
+		defer sharing.close()
+
+		input = sharing
 	}
 
 	close(ready)
@@ -173,7 +183,7 @@ func RunInteractive(args ssh.Arguments, executable string, quiet bool, auth plug
 	abort := make(chan struct{})
 
 	go func() {
-		defer func() { _ = s.Stdin().Close() }()
+		defer func() { _ = s.Close() }()
 
 		if sharing != nil {
 			defer sharing.close()
@@ -228,11 +238,11 @@ func RunInteractive(args ssh.Arguments, executable string, quiet bool, auth plug
 		case <-abort:
 		case <-signals.Done():
 		case <-s.Done():
-			cancel()
-
 			if sharing != nil {
 				sharing.finish()
 			}
+
+			ctx.Stop(nil)
 
 			return s.Wait()
 		case <-ticker.C:
@@ -246,7 +256,7 @@ func RunInteractive(args ssh.Arguments, executable string, quiet bool, auth plug
 			continue
 		}
 
-		_ = s.Stop()
+		s.Stop()
 		<-s.Done()
 
 		return 130, nil

@@ -12,8 +12,10 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/veynu/nodus"
+
 	"github.com/Sn0wo2/sshw/internal/config"
-	"github.com/Sn0wo2/sshw/internal/plugin"
+
 	"github.com/Sn0wo2/sshw/internal/terminal"
 	"github.com/Sn0wo2/sshw/internal/utils"
 
@@ -21,6 +23,17 @@ import (
 )
 
 var foregroundSGR = regexp.MustCompile(`\x1b\[(?:39|38;2` + strings.Repeat(`;(?:[0-9]{1,2}|1[0-9]{2}|2[0-4][0-9]|25[0-5])`, 3) + `)m`)
+
+func (p *Renderer) Enable(ctx *nodus.Context) error {
+	_, err := ctx.Provide(p)
+
+	return err
+}
+
+type Attached struct {
+	*nodus.Context
+	Active bool
+}
 
 type Renderer struct {
 	output                     io.Writer
@@ -33,20 +46,22 @@ type Renderer struct {
 	dirty                      bool
 }
 
-func (r *Renderer) Attach(cfg config.PluginConfig, output io.Writer, size terminal.Size) (time.Duration, error) {
+func (r *Renderer) Attach(ctx *nodus.Context, output io.Writer, size terminal.Size) (time.Duration, error) {
 	if size.Height < 3 || size.Width < 2 {
-		return 0, nil
+		_, err := config.Decode(ctx, "renderer", nil, nil)
+
+		return 0, err
 	}
 
 	settings := struct {
 		AllowSGR, Wrap           bool
 		Mode, Refresh, Separator string
 	}{Mode: "decstbm", Refresh: "1s", Separator: "  "}
-	if err := config.DecodePlugin(cfg, &settings); err != nil {
+	if on, err := config.Decode(ctx, "renderer", &settings, nil); err != nil || !on {
 		return 0, err
 	}
 
-	refresh, err := (utils.Duration{}).Positive("plugin renderer: Refresh", settings.Refresh)
+	refresh, err := utils.PositiveDuration("plugin renderer: Refresh", settings.Refresh)
 	if err != nil {
 		return 0, err
 	}
@@ -71,7 +86,7 @@ func (r *Renderer) Write(p []byte) (int, error) {
 	return r.output.Write(p)
 }
 
-func (r *Renderer) Mount(id string) (plugin.Widget, error) {
+func (r *Renderer) Mount(id string) (*widget, error) {
 	if id == "" {
 		return nil, errors.New("renderer: widget ID cannot be empty")
 	}

@@ -6,11 +6,15 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 
+	"github.com/veynu/nodus"
+	"github.com/veynu/nodus/plugin"
+
 	"github.com/Sn0wo2/sshw/internal/config"
-	"github.com/Sn0wo2/sshw/internal/plugin"
+
 	"github.com/Sn0wo2/sshw/internal/plugins/bar"
 	"github.com/Sn0wo2/sshw/internal/plugins/credentials"
 	"github.com/Sn0wo2/sshw/internal/plugins/hooks"
@@ -21,16 +25,11 @@ import (
 	"github.com/Sn0wo2/sshw/internal/scp"
 	"github.com/Sn0wo2/sshw/internal/session"
 	"github.com/Sn0wo2/sshw/internal/ssh"
+	"github.com/Sn0wo2/sshw/internal/utils"
 
 	"github.com/Sn0wo2/caelum"
 	"github.com/spf13/cobra"
 )
-
-type application struct {
-	config  config.Config
-	plugins map[string]plugin.Loaded
-	auth    plugin.Authentication
-}
 
 func main() {
 	formatter := caelum.DefaultFormatter()
@@ -42,116 +41,103 @@ func main() {
 	cfg.Stacktrace = []caelum.Level{}
 	cfg.Writers[0].Compact = &formatter
 
+	ctx := nodus.New(nodus.Options{ErrorHandler: utils.HandleError})
 	if _, err := caelum.Init(cfg); err != nil {
-		panic(err)
+		_, _ = fmt.Fprintln(os.Stderr, err)
+		_ = ctx.Close()
+
+		os.Exit(1)
 	}
 
 	code, err := func() (int, error) {
 		args := os.Args[1:]
+		if handled, err := askpass.Handle(ctx.With(config.Args, args)); handled {
+			return 0, err
+		}
 
 		readConfig := sync.OnceValues(config.Load)
-		load := sync.OnceValues(func() (application, error) {
+
+		var manager *plugin.Manager
+
+		const storeSummary = "Manage saved credentials"
+
+		type builtin struct {
+			id, summary string
+			defaultOn   bool
+			factory     plugin.Factory
+		}
+
+		builtins := []builtin{
+			{"credential", storeSummary, true, func() plugin.Plugin { return credentials.Store{} }},
+			{"login", "Fill OpenSSH password and passphrase prompts", true, func() plugin.Plugin { return &login.Login{} }},
+			{"prompt", "Respond to user-defined remote prompts", true, func() plugin.Plugin { return prompt.Prompt{} }},
+			{"config", "Inspect sshw authentication settings", true, func() plugin.Plugin {
+				return plugin.Func(func(c *nodus.Context) error {
+					_, err := c.Provide[ssh.Inspect](ssh.ForHost)
+
+					return err
+				})
+			}},
+			{"renderer", "Render terminal widgets", false, func() plugin.Plugin { return &renderer.Renderer{} }},
+			{"hooks", "Run local or remote commands on session start and attach", false, func() plugin.Plugin { return plugin.Func(hooks.Enable) }},
+		}
+		if bar.Factory != nil {
+			builtins = append(builtins, builtin{"bar", "Display command output in the terminal footer", false, bar.Factory})
+		}
+
+		load := func(wanted ...string) error {
 			cfg, err := readConfig()
 			if err != nil {
-				return application{}, err
+				return err
 			}
 
-			definitions := []plugin.Definition{
-				login.Definition(),
-				prompt.Definition(),
-				{Metadata: plugin.Metadata{ID: "renderer", Description: "Render terminal widgets"}, New: func() *plugin.Capabilities { return &plugin.Capabilities{Display: &renderer.Renderer{}} }},
-				{Metadata: plugin.Metadata{ID: "bar", Description: "Display command output in the terminal footer", Needs: []string{"renderer"}}, New: func() *plugin.Capabilities { return &plugin.Capabilities{Footer: &bar.Bar{}} }},
-				hooks.Definition(),
-				credentials.Definition(cfg.CredentialCommand),
-				{Metadata: plugin.Metadata{ID: "config", Description: "Inspect sshw authentication settings", DefaultOn: true}},
+			if _, err := ctx.Provide(cfg); err != nil {
+				return err
 			}
 
-			plugins := make(map[string]plugin.Loaded, len(definitions))
-			explicit := make(map[string]bool, len(definitions))
+			manager = plugin.New(ctx)
 
-			for _, definition := range definitions {
-				meta := definition.Metadata
-				if _, exists := plugins[meta.ID]; meta.ID == "" || exists {
-					return application{}, fmt.Errorf("invalid or duplicate plugin ID %q", meta.ID)
-				}
+			barOn, _, err := config.Enabled("bar", cfg.Plugins["bar"])
+			if err != nil {
+				return err
+			}
 
-				settings := cfg.Plugin(meta.ID)
+			if barOn && bar.Factory == nil {
+				return errors.New("bar is unavailable in this build (enable sshw_bar)")
+			}
 
-				enabled, set, err := settings.Enabled()
+			for _, item := range builtins {
+				id := item.id
+
+				on, explicit, err := config.Enabled(id, cfg.Plugins[id])
 				if err != nil {
-					return application{}, err
+					return err
 				}
 
-				if set {
-					explicit[meta.ID] = true
-				} else {
-					enabled = meta.DefaultOn
+				if !explicit {
+					on = item.defaultOn || id == "renderer" && barOn
 				}
 
-				plugins[meta.ID] = plugin.Loaded{Metadata: meta, Config: settings, Enabled: enabled}
-			}
-
-			var enable func(string)
-
-			enable = func(id string) {
-				for _, need := range plugins[id].Metadata.Needs {
-					if item, ok := plugins[need]; ok && !explicit[need] && !item.Enabled {
-						item.Enabled = true
-						plugins[need] = item
-
-						enable(need)
-					}
+				if id == "renderer" && barOn && !on {
+					return errors.New(`plugin "bar" requires enabled plugin "renderer"`)
 				}
-			}
 
-			for _, definition := range definitions {
-				if plugins[definition.Metadata.ID].Enabled {
-					enable(definition.Metadata.ID)
-				}
-			}
-
-			for _, definition := range definitions {
-				item := plugins[definition.Metadata.ID]
-				if !item.Enabled {
+				if len(wanted) > 0 && (!on || !slices.Contains(wanted, id)) {
 					continue
 				}
 
-				for _, need := range item.Metadata.Needs {
-					if !plugins[need].Enabled {
-						return application{}, fmt.Errorf("plugin %q requires enabled plugin %q", item.Metadata.ID, need)
+				if err := manager.RegisterFactory(id, item.factory); err != nil {
+					return err
+				}
+
+				if on {
+					if err := manager.Enable(id); err != nil {
+						return err
 					}
 				}
-
-				if definition.New != nil {
-					item.Instance = definition.New()
-					plugins[item.Metadata.ID] = item
-				}
 			}
 
-			var auth plugin.Authentication
-			if credentials := plugins["credential"].Instance; credentials != nil {
-				auth.Credentials = credentials.Credentials
-			}
-
-			if login := plugins["login"].Instance; login != nil {
-				auth.Login = login.Login
-			}
-
-			if prompt := plugins["prompt"].Instance; prompt != nil {
-				auth.Prompt = prompt.Prompt
-			}
-
-			return application{config: cfg, plugins: plugins, auth: auth}, nil
-		})
-
-		loadAuth := func() (plugin.Authentication, config.Config, error) {
-			app, err := load()
-
-			return app.auth, app.config, err
-		}
-
-		if handled, err := askpass.Handle(args); handled {
-			return 0, err
+			return nil
 		}
 
 		program, err := scp.LoadProgram()
@@ -241,18 +227,29 @@ func main() {
 			dispatch = args[0]
 		}
 
-		env := scp.Environment{SSHPath: sshPath, Quiet: quiet, Load: loadAuth}
+		ctx.Set(config.Quiet, quiet)
+		ctx.Set(config.Args, args)
+		ctx.Set(ssh.Binary, override)
+		ctx.Set(ssh.Mode, reconnect)
 
-		if program != nil {
-			return program.Run(args, env)
-		}
+		if program != nil || dispatch == "scp" {
+			if _, err := ctx.Provide[ssh.ResolvePath](sshPath); err != nil {
+				return 1, err
+			}
 
-		if dispatch == "scp" {
+			if _, err := ctx.Provide[config.Activate](load); err != nil {
+				return 1, err
+			}
+
+			if program != nil {
+				return scp.Run(ctx.With(scp.Request, program))
+			}
+
 			if reconnect != "" {
 				return 1, errors.New("--reconnect applies only to interactive SSH shells")
 			}
 
-			return scp.Run(args[1:], env, override)
+			return scp.Run(ctx.With(config.Args, args[1:]))
 		}
 
 		encode := func(cmd *cobra.Command, value any) error {
@@ -286,8 +283,7 @@ Connect:
   sshw -G user@host               Show OpenSSH's effective configuration.
   sshw --reconnect=fresh user@host Reconnect to a new shell after connection loss.
   sshw --reconnect=tmux user@host  Resume the same shell using remote tmux.
-  sshw scp [options] SRC... DST   Copy files through sshw (see sshw scp --help).
-  Put sshw options first: --ssh-path PATH selects OpenSSH; --quiet (or a
+`+scp.Help+`  Put sshw options first: --ssh-path PATH selects OpenSSH; --quiet (or a
   leading -q) quiets sshw. Set SSHBinPath in ~/.ssh/sshw/config.toml to keep
   the executable choice.
   Auto-reconnect works only for interactive shells. Ctrl+] cancels;
@@ -319,56 +315,57 @@ Manage:
 		})
 		root.SetHelpCommand(&cobra.Command{Hidden: true})
 
-		enabled := func(id string) (application, error) {
-			app, err := load()
-			if err == nil && !app.plugins[id].Enabled {
-				err = fmt.Errorf("plugin %q is disabled", id)
-			}
-
-			return app, err
-		}
-
-		plugins := &cobra.Command{Use: "plugin", Short: "Inspect built-in plugins"}
-		plugins.AddCommand(&cobra.Command{
+		inspection := &cobra.Command{Use: "plugin", Short: "Inspect built-in plugins"}
+		inspection.AddCommand(&cobra.Command{
 			Use: "list", Short: "Print plugin metadata and enabled states as JSON", Args: cobra.NoArgs,
 			RunE: func(cmd *cobra.Command, _ []string) error {
-				app, err := load()
-				if err != nil {
+				if err := load(); err != nil {
 					return err
 				}
 
-				list := make(map[string]any, len(app.plugins))
-				for id, item := range app.plugins {
-					list[id] = struct {
-						plugin.Metadata
+				list := make(map[string]any, len(builtins))
+				for _, item := range builtins {
+					id := item.id
+					state, _ := manager.State(id)
 
-						Enabled bool
-					}{item.Metadata, item.Enabled}
+					var needs []string
+					if id == "bar" {
+						needs = []string{"renderer"}
+					}
+
+					list[id] = struct {
+						ID, Description    string
+						Needs              []string
+						DefaultOn, Enabled bool
+					}{id, item.summary, needs, item.defaultOn, state == plugin.Enabled}
 				}
 
 				return encode(cmd, list)
 			},
 		})
 
-		credentials := &cobra.Command{Use: "credential", Short: "Manage saved credentials"}
+		credentialCmd := &cobra.Command{Use: "credential", Short: storeSummary}
 		for _, action := range [...]struct{ name, summary string }{
 			{"set", "Save or replace a credential"},
 			{"delete", "Delete a saved credential"},
 		} {
-			credentials.AddCommand(&cobra.Command{
+			credentialCmd.AddCommand(&cobra.Command{
 				Use: action.name + " NAME", Short: action.summary, Args: cobra.ExactArgs(1),
 				RunE: func(_ *cobra.Command, args []string) error {
-					app, err := enabled("credential")
-					if err != nil {
+					if err := load("credential"); err != nil {
 						return err
 					}
 
-					store := app.plugins["credential"].Instance.Credentials
-					if action.name == "set" {
-						return store.Set(args[0], quiet)
+					store, ok := ctx.Get[credentials.Store]()
+					if !ok {
+						return errors.New(`plugin "credential" is disabled`)
 					}
 
-					return store.Delete(args[0])
+					if action.name == "set" {
+						return store.Set(ctx, args[0])
+					}
+
+					return store.Delete(ctx, args[0])
 				},
 			})
 		}
@@ -381,9 +378,13 @@ Manage:
 					return cmd.Help()
 				}
 
-				app, err := enabled("config")
-				if err != nil {
+				if err := load("config", "credential", "login", "prompt"); err != nil {
 					return err
+				}
+
+				explain, ok := ctx.Get[ssh.Inspect]()
+				if !ok {
+					return errors.New(`plugin "config" is disabled`)
 				}
 
 				host, index := ssh.Arguments(args).Destination()
@@ -391,12 +392,12 @@ Manage:
 					return errors.New("config explain expects OpenSSH options followed by one destination")
 				}
 
-				rules, err := app.auth.ForHost(host, true, app.config)
+				rules, err := explain(ctx.With(config.Quiet, true), host)
 				if err != nil {
 					return err
 				}
 
-				return encode(cmd, rules.Explain())
+				return encode(cmd, rules.Explanation)
 			},
 		})
 
@@ -404,7 +405,7 @@ Manage:
 			&cobra.Command{
 				Use: "list", Short: "List live local sessions as JSON", Args: cobra.NoArgs,
 				RunE: func(cmd *cobra.Command, _ []string) error {
-					items, err := session.List()
+					items, err := session.List(ctx)
 					if err != nil {
 						return err
 					}
@@ -417,15 +418,15 @@ Manage:
 				Long: `Access a live shell from the same OS account. Press Ctrl+] to detach.
 With piped input, sshw detaches after stdin closes and no output arrives for
 three seconds. Detaching leaves the shell open.`,
-				RunE: func(_ *cobra.Command, args []string) error { return session.Attach(args[0]) },
+				RunE: func(_ *cobra.Command, args []string) error { return session.Attach(ctx, args[0]) },
 			},
 			&cobra.Command{
 				Use: "revoke ID", Short: "End local access without closing SSH", Args: cobra.ExactArgs(1),
-				RunE: func(_ *cobra.Command, args []string) error { return session.Revoke(args[0]) },
+				RunE: func(_ *cobra.Command, args []string) error { return session.Revoke(ctx, args[0]) },
 			},
-			credentials,
+			credentialCmd,
 			configInfo,
-			plugins,
+			inspection,
 		)
 
 		if command, _, _ := root.Find([]string{dispatch}); dispatch == "" || dispatch == "-h" || dispatch == "--help" ||
@@ -440,7 +441,7 @@ three seconds. Detaching leaves the shell open.`,
 
 			root.SetArgs(args)
 
-			return 0, root.Execute()
+			return 0, root.ExecuteContext(ctx)
 		}
 
 		sshArgs := ssh.Arguments(args)
@@ -459,22 +460,25 @@ three seconds. Detaching leaves the shell open.`,
 				return 1, errors.New("--reconnect applies only to interactive SSH shells")
 			}
 
-			return ssh.RunNative(exec.Command(executable, sshArgs...)) //nolint:gosec // G204: runs the selected OpenSSH client.
+			return ssh.RunNative(ctx, exec.Command(executable, sshArgs...)) //nolint:gosec // G204: runs the selected OpenSSH client.
 		}
 
-		app, err := load()
-		if err != nil {
+		if _, err := ctx.Provide[config.Activate](load); err != nil {
 			return 1, err
 		}
 
-		return session.RunInteractive(sshArgs, executable, quiet, app.auth, app.config, app.plugins["renderer"], app.plugins["bar"], app.plugins["hooks"], reconnect)
+		return session.RunInteractive(ctx.With(ssh.Binary, executable))
 	}()
 	if err != nil {
-		_ = caelum.Error("sshw", caelum.Err(err))
+		_ = utils.HandleError(ctx, err)
 
 		if code == 0 {
 			code = 1
 		}
+	}
+
+	if err := ctx.Close(); err != nil && code == 0 {
+		code = 1
 	}
 
 	_ = caelum.Close()

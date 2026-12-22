@@ -1,6 +1,7 @@
 package terminal
 
 import (
+	"context"
 	"errors"
 	"io"
 	"os"
@@ -9,6 +10,9 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/veynu/nodus"
+	"github.com/veynu/nodus/lifecycle"
 
 	"github.com/Sn0wo2/sshw/internal/utils"
 
@@ -27,44 +31,61 @@ func CurrentSize() Size {
 	return Size{w, h}
 }
 
-func Raw() (func(), error) {
-	fd := int(os.Stdin.Fd())
-	restoreInput := func() {}
+func Raw(ctx *nodus.Context) error {
+	_, err := ctx.Initialize(func() (io.Closer, error) {
+		fd := int(os.Stdin.Fd())
 
-	if term.IsTerminal(fd) {
-		state, err := term.MakeRaw(fd)
-		if err != nil {
-			return nil, err
+		var state *term.State
+
+		if term.IsTerminal(fd) {
+			var err error
+
+			state, err = term.MakeRaw(fd)
+			if err != nil {
+				return nil, err
+			}
 		}
 
-		restoreInput = func() { _ = term.Restore(fd, state) }
-	}
+		restore := enableOutput()
 
-	restoreOutput := enableOutput()
+		return lifecycle.CloseFunc(func() error {
+			restore()
 
-	return func() {
-		restoreOutput()
-		restoreInput()
-	}, nil
+			if state != nil {
+				return term.Restore(fd, state)
+			}
+
+			return nil
+		}), nil
+	})
+
+	return err
 }
 
 type Terminal struct {
 	io.ReadWriteCloser
 
-	pty     pty.Pty
-	process *pty.Cmd
-	mu      sync.Mutex
-	size    Size
-	exited  bool
+	pty         pty.Pty
+	process     *pty.Cmd
+	mu          sync.Mutex
+	size        Size
+	exited      bool
+	releaseStop func() bool
 }
 
-func Start(cmd *exec.Cmd, size Size) (*Terminal, error) {
+func Start(ctx *nodus.Context, cmd *exec.Cmd, size Size) (*Terminal, error) {
 	if cmd.Err != nil {
 		return nil, cmd.Err
 	}
 
 	p, err := pty.New()
 	if err != nil {
+		return nil, err
+	}
+
+	if err := ctx.Err(); err != nil {
+		_ = p.Close()
+
 		return nil, err
 	}
 
@@ -87,6 +108,7 @@ func Start(cmd *exec.Cmd, size Size) (*Terminal, error) {
 	}
 
 	t.ReadWriteCloser = stream(p)
+	t.releaseStop = context.AfterFunc(ctx, func() { _ = t.Stop() })
 
 	return t, nil
 }
@@ -155,6 +177,7 @@ func (t *Terminal) Drain(consume func([]byte) error) (int, error) {
 	}()
 
 	code, err := utils.ExitCode(t.process.Wait())
+	t.releaseStop()
 
 	t.mu.Lock()
 	t.exited = true

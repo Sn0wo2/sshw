@@ -2,45 +2,65 @@ package credentials
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
+	"regexp"
 	"slices"
 	"time"
 
-	"github.com/Sn0wo2/sshw/internal/plugin"
+	"github.com/veynu/nodus"
+
+	"github.com/Sn0wo2/sshw/internal/config"
 	"github.com/Sn0wo2/sshw/internal/utils"
 
-	"github.com/zalando/go-keyring"
 	"golang.org/x/term"
 )
 
 const service = "sshw"
 
-func Definition(command []string) plugin.Definition {
-	return plugin.Definition{
-		Metadata: plugin.Metadata{ID: "credential", Description: "Manage saved credentials", DefaultOn: true},
-		New: func() *plugin.Capabilities {
-			return &plugin.Capabilities{Credentials: store(command)}
-		},
+var errKeyring = errors.New("keyring is unavailable in this build (configure CredentialCommand or enable sshw_keyring)")
+
+func (p Store) Enable(ctx *nodus.Context) error {
+	cfg, err := ctx.Require[config.Config]()
+	if err != nil {
+		return err
 	}
+
+	p.command = cfg.CredentialCommand
+	_, err = ctx.Provide(p)
+
+	return err
 }
 
-type store []string
+type Store struct {
+	command []string
+}
 
-func (s store) Source() string {
-	if len(s) != 0 {
+func (s Store) Source() string {
+	if len(s.command) != 0 {
 		return "external command"
+	}
+
+	if keyringBackend == nil {
+		return "unavailable"
 	}
 
 	return "keyring"
 }
 
-func (s store) Set(name string, quiet bool) error {
+func (s Store) Set(ctx *nodus.Context, name string) error {
+	quiet := ctx.LookupOr(config.Quiet, false)
+
 	if name == "" {
 		return errors.New("credential name cannot be empty")
+	}
+
+	if len(s.command) == 0 && keyringBackend == nil {
+		return errKeyring
 	}
 
 	if !quiet {
@@ -63,48 +83,23 @@ func (s store) Set(name string, quiet bool) error {
 		return errors.New("credential must be a nonempty single line")
 	}
 
-	if len(s) == 0 {
-		return keyring.Set(service, name, string(secret))
-	}
-
-	_, err = s.run("set", name, secret)
+	_, err = s.run(ctx, "set", name, secret)
 
 	return err
 }
 
-func (s store) Delete(name string) error {
+func (s Store) Delete(ctx *nodus.Context, name string) error {
 	if name == "" {
 		return errors.New("credential name cannot be empty")
 	}
 
-	if len(s) != 0 {
-		_, err := s.run("delete", name, nil)
+	_, err := s.run(ctx, "delete", name, nil)
 
-		return err
-	}
-
-	if err := keyring.Delete(service, name); !errors.Is(err, keyring.ErrNotFound) {
-		return err
-	}
-
-	return nil
+	return err
 }
 
-func (s store) Get(name string) ([]byte, error) {
-	var (
-		secret []byte
-		err    error
-	)
-
-	if len(s) == 0 {
-		var value string
-
-		value, err = keyring.Get(service, name)
-		secret = []byte(value)
-	} else {
-		secret, err = s.run("get", name, nil)
-	}
-
+func (s Store) Get(ctx *nodus.Context, name string) ([]byte, error) {
+	secret, err := s.run(ctx, "get", name, nil)
 	if err == nil && !utils.SingleLine(secret) {
 		err = errors.New("credential must be a nonempty single line")
 	}
@@ -118,11 +113,19 @@ func (s store) Get(name string) ([]byte, error) {
 	return secret, nil
 }
 
-func (s store) run(operation, name string, secret []byte) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+func (s Store) run(parent *nodus.Context, operation, name string, secret []byte) ([]byte, error) {
+	if len(s.command) == 0 {
+		if keyringBackend == nil {
+			return nil, errKeyring
+		}
+
+		return keyringBackend(operation, name, secret)
+	}
+
+	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, s[0], slices.Concat(s[1:], []string{operation, service, name})...) //nolint:gosec // G204: runs the configured CredentialCommand.
+	cmd := exec.CommandContext(ctx, s.command[0], slices.Concat(s.command[1:], []string{operation, service, name})...) //nolint:gosec // G204: runs the configured CredentialCommand.
 	cmd.Stdin = bytes.NewReader(secret)
 	cmd.WaitDelay = time.Second
 
@@ -138,4 +141,87 @@ func (s store) run(operation, name string, secret []byte) ([]byte, error) {
 	}
 
 	return output.Bytes(), nil
+}
+
+type CredentialRule struct {
+	Pattern     *regexp.Regexp
+	LoginPrompt string
+	Name        string
+	Remaining   int
+	Expires     time.Time
+	Manual      bool
+}
+
+func (r CredentialRule) Active() bool {
+	return r.Remaining > 0 && (r.Expires.IsZero() || time.Now().Before(r.Expires))
+}
+
+type RuleConfig struct {
+	Mode, Pattern, Credential string
+	Limit                     int
+	Timeout                   string
+}
+
+func (r RuleConfig) Compile(defaultLimit int) (CredentialRule, error) {
+	manual := r.Mode == "" || r.Mode == "manual"
+	if !manual && r.Mode != "auto" {
+		return CredentialRule{}, fmt.Errorf("invalid Mode %q: use manual or auto", r.Mode)
+	}
+
+	if r.Pattern == "" || r.Limit < 0 || !manual && r.Credential == "" {
+		return CredentialRule{}, errors.New("rules require a Pattern, auto rules require a Credential, and Limit cannot be negative")
+	}
+
+	pattern, err := regexp.Compile(r.Pattern)
+	if err != nil {
+		return CredentialRule{}, err
+	}
+
+	if pattern.MatchString("") {
+		return CredentialRule{}, errors.New("rule Pattern must not match empty input")
+	}
+
+	rule := CredentialRule{Pattern: pattern, Name: r.Credential, Remaining: cmp.Or(r.Limit, defaultLimit), Manual: manual}
+	if r.Timeout != "" {
+		timeout, err := utils.PositiveDuration("Timeout", r.Timeout)
+		if err != nil {
+			return CredentialRule{}, err
+		}
+
+		rule.Expires = time.Now().Add(timeout)
+	}
+
+	return rule, nil
+}
+
+func Rules[R interface {
+	Compile(defaultLimit int) (T, error)
+}, T any](ctx *nodus.Context, id string) ([]T, error) {
+	settings := struct {
+		DefaultLimit int
+		Rules        []R
+	}{DefaultLimit: 1}
+
+	var local struct{ Rules []R }
+	if enabled, err := config.Decode(ctx, id, &settings, &local); !enabled || err != nil {
+		return nil, err
+	}
+
+	if settings.DefaultLimit < 1 {
+		return nil, errors.New("DefaultLimit must be positive")
+	}
+
+	rules := make([]T, 0, len(settings.Rules)+len(local.Rules))
+	for _, group := range [...][]R{settings.Rules, local.Rules} {
+		for _, rule := range group {
+			compiled, err := rule.Compile(settings.DefaultLimit)
+			if err != nil {
+				return nil, err
+			}
+
+			rules = append(rules, compiled)
+		}
+	}
+
+	return rules, nil
 }

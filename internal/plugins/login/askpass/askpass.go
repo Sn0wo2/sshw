@@ -1,6 +1,7 @@
 package askpass
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/json"
@@ -14,6 +15,10 @@ import (
 	"sync"
 	"time"
 	"unicode"
+
+	"github.com/Sn0wo2/sshw/internal/config"
+	"github.com/Sn0wo2/sshw/internal/utils"
+	"github.com/veynu/nodus"
 
 	"github.com/Sn0wo2/caelum"
 	"golang.org/x/term"
@@ -31,7 +36,7 @@ type response struct {
 	Error *string `json:"Error,omitempty"`
 }
 
-func Configure(cmd *exec.Cmd, quiet bool, respond func(string) ([]byte, error)) (func(), error) {
+func Configure(ctx *nodus.Context, cmd *exec.Cmd, respond func(*nodus.Context, string) ([]byte, error)) (func(), error) {
 	executable, err := os.Executable()
 	if err != nil {
 		return nil, err
@@ -42,11 +47,21 @@ func Configure(cmd *exec.Cmd, quiet bool, respond func(string) ([]byte, error)) 
 		return nil, err
 	}
 
+	ctx = ctx.Fork()
+	ctx = ctx.WithErrorHandler(func(c *nodus.Context, err error) error {
+		if c.LookupOr(config.Quiet, false) {
+			return nil
+		}
+
+		return utils.WarningError{Message: "SSH authentication failed", Fields: []caelum.Field{caelum.Err(err)}}
+	})
+	context.AfterFunc(ctx, func() { _ = listener.Close() })
+
 	token := rand.Text() + rand.Text()
 	cmd.Env = append(cmd.Environ(), "SSH_ASKPASS="+executable, "SSH_ASKPASS_REQUIRE=force",
 		endpointEnv+"="+listener.Addr().String()+";"+token)
 
-	go func() {
+	err = ctx.Go(func(_ context.Context) error {
 		var serial sync.Mutex
 
 		slots := make(chan struct{}, 8)
@@ -54,53 +69,70 @@ func Configure(cmd *exec.Cmd, quiet bool, respond func(string) ([]byte, error)) 
 		for {
 			conn, err := listener.Accept()
 			if err != nil {
-				return
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+
+				return err
 			}
 
-			slots <- struct{}{}
+			select {
+			case slots <- struct{}{}:
+			case <-ctx.Done():
+				_ = conn.Close()
 
-			go func() {
+				return nil
+			}
+
+			if err := ctx.Go(func(worker context.Context) error {
 				defer func() { <-slots }()
+				defer context.AfterFunc(worker, func() { _ = conn.Close() })()
 
-				err := func() error {
-					defer func() { _ = conn.Close() }()
+				defer func() { _ = conn.Close() }()
 
-					_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+				_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
 
-					var req request
-					if json.NewDecoder(io.LimitReader(conn, 8192)).Decode(&req) != nil ||
-						subtle.ConstantTimeCompare([]byte(req.Token), []byte(token)) != 1 {
-						return nil
-					}
-
-					serial.Lock()
-					secret, err := respond(req.Prompt)
-					serial.Unlock()
-
-					defer clear(secret)
-
-					reply := response{Value: secret}
-
-					if err != nil {
-						message := err.Error()
-						reply = response{Error: &message}
-					}
-
-					_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
-
-					return json.NewEncoder(conn).Encode(reply)
-				}()
-				if err != nil && !quiet {
-					_ = caelum.Warn("SSH authentication failed", caelum.Err(err))
+				var req request
+				if json.NewDecoder(io.LimitReader(conn, 8192)).Decode(&req) != nil ||
+					subtle.ConstantTimeCompare([]byte(req.Token), []byte(token)) != 1 {
+					return nil
 				}
-			}()
-		}
-	}()
 
-	return func() { _ = listener.Close() }, nil
+				serial.Lock()
+				secret, err := respond(ctx, req.Prompt)
+				serial.Unlock()
+
+				defer clear(secret)
+
+				reply := response{Value: secret}
+
+				if err != nil {
+					message := err.Error()
+					reply = response{Error: &message}
+				}
+
+				_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
+
+				return json.NewEncoder(conn).Encode(reply)
+			}); err != nil {
+				_ = conn.Close()
+
+				return ctx.Err()
+			}
+		}
+	})
+	if err != nil {
+		ctx.Stop(err)
+
+		return nil, err
+	}
+
+	return func() { _ = ctx.Close() }, nil
 }
 
-func Handle(args []string) (bool, error) {
+func Handle(ctx *nodus.Context) (bool, error) {
+	args, _ := ctx.Lookup(config.Args)
+
 	endpoint := os.Getenv(endpointEnv)
 	if endpoint == "" {
 		return false, nil
@@ -133,7 +165,7 @@ func Handle(args []string) (bool, error) {
 		secret, err = Console(args[0])
 	default:
 		secret, err = func() ([]byte, error) {
-			conn, err := net.DialTimeout("tcp4", address, 2*time.Second) //nolint:gosec // G704: Handle only accepts a loopback endpoint.
+			conn, err := (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, "tcp4", address)
 			if err != nil {
 				return nil, err
 			}

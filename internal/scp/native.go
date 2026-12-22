@@ -17,33 +17,102 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Sn0wo2/caelum"
 	"github.com/Sn0wo2/sshw/internal/config"
-	"github.com/Sn0wo2/sshw/internal/plugin"
 	"github.com/Sn0wo2/sshw/internal/scp/transfer"
 	"github.com/Sn0wo2/sshw/internal/ssh"
 	"github.com/Sn0wo2/sshw/internal/utils"
 	"github.com/pkg/sftp"
+	"github.com/veynu/nodus"
 	"golang.org/x/term"
 )
 
-const programEnv = "SSHW_INTERNAL_SCP"
-
-type Environment struct {
-	SSHPath func(host string) (string, error)
-	Load    func() (plugin.Authentication, config.Config, error)
-	Quiet   bool
-}
-
-type Program struct {
-	SSH   string `json:"ssh,omitempty"`
-	Sudo  string `json:"sudo,omitempty"`
-	Quiet bool   `json:"quiet,omitempty"`
-}
+const Help = "  sshw scp [options] SRC... DST   Copy files through sshw (see sshw scp --help).\n"
 
 //nolint:maintidx // single-use helpers are inlined into this entry point.
-func Run(args []string, env Environment, override string) (int, error) {
-	o := &options{Options: transfer.Options{Parallel: 1}}
+func Run(app *nodus.Context) (int, error) {
+	args, _ := app.Lookup(config.Args)
+	override, _ := app.Lookup(ssh.Binary)
+
+	sshPath, err := app.Require[ssh.ResolvePath]()
+	if err != nil {
+		return 1, err
+	}
+
+	load, err := app.Require[config.Activate]()
+	if err != nil {
+		return 1, err
+	}
+
+	if p, _ := app.Lookup(Request); p != nil {
+		host, index := ssh.Arguments(args).Destination()
+		if host == "" {
+			return 1, fmt.Errorf("unexpected scp SSH arguments %q", args)
+		}
+
+		executable, err := sshPath(host)
+		if err != nil {
+			return 1, err
+		}
+
+		if err := load("credential", "login", "prompt"); err != nil {
+			return 1, err
+		}
+
+		executable = cmp.Or(executable, "ssh")
+
+		if p.Sudo == "" {
+			cmd := exec.Command(executable, args...) //nolint:gosec // G204: runs the selected OpenSSH client for scp.
+
+			execution, err := ssh.Prepare(app, cmd)
+			if err != nil {
+				return 1, err
+			}
+
+			return execution.Run(false)
+		}
+
+		r := &remote{sudo: newSudo(p.Sudo)}
+
+		opts, script := slices.Clone(args[:index]), strings.Join(args[index+1:], " ")
+		if i := slices.Index(opts, "-s"); i >= 0 {
+			opts = slices.Delete(opts, i, i+1)
+			script = sftpServerScript
+		}
+
+		cmd := exec.Command(executable, append(opts, args[index], r.sudo.command(script))...) //nolint:gosec // G204: runs the selected OpenSSH client for scp.
+		cmd.Stdout = os.Stdout
+
+		proc, err := r.start(app, cmd, os.Stderr)
+		if err != nil {
+			return 1, err
+		}
+
+		go func() {
+			_, _ = io.Copy(proc.stdin, os.Stdin)
+			_ = proc.stdin.Close()
+		}()
+
+		return utils.ExitCode(proc.Wait())
+	}
+
+	var o struct {
+		transfer.Options
+		sudoUser   string
+		help       bool
+		program    string
+		port       string
+		sshOptions []string
+		buffer     int
+		requests   int
+		operands   []string
+
+		native      []string
+		nativeRetry int
+		transfer    bool
+		unsupported []string
+	}
+
+	o.Parallel = 1
 
 	i := 0
 	for ; i < len(args); i++ {
@@ -79,9 +148,7 @@ func Run(args []string, env Environment, override string) (int, error) {
 
 			switch name {
 			case "sudo":
-				if o.sudoUser == "" {
-					o.sudoUser = "root"
-				}
+				o.sudoUser = cmp.Or(o.sudoUser, "root")
 			case "sudo-user":
 				if value == "" || strings.HasPrefix(value, "-") {
 					return 1, fmt.Errorf("invalid --sudo-user %q", value)
@@ -154,10 +221,6 @@ func Run(args []string, env Environment, override string) (int, error) {
 		for j := 1; j < len(arg); j++ {
 			c := arg[j]
 			if !strings.ContainsRune(`cDFiJlPSXo`, rune(c)) {
-				if !strings.ContainsRune(`12346ABCOpqRrsTvdft`, rune(c)) {
-					return 1, fmt.Errorf("unknown scp option -%c", c)
-				}
-
 				cluster = append(cluster, c)
 
 				switch c {
@@ -176,6 +239,9 @@ func Run(args []string, env Environment, override string) (int, error) {
 					o.Preserve = true
 				case '3', 'O', 'R', 'd', 'f', 't':
 					o.unsupported = append(o.unsupported, "-"+string(c))
+				case '1', '2', 's', 'T':
+				default:
+					return 1, fmt.Errorf("unknown scp option -%c", c)
 				}
 
 				continue
@@ -384,7 +450,7 @@ Transfer mode (any option below; one remote host, upload or download, SFTP):
 			return 1, errors.New("transfer mode needs a remote SOURCE or TARGET")
 		}
 
-		executable, err := env.SSHPath(peer.host)
+		executable, err := sshPath(peer.host)
 		if err != nil {
 			return 1, err
 		}
@@ -393,14 +459,13 @@ Transfer mode (any option below; one remote host, upload or download, SFTP):
 			executable = override
 		}
 
-		auth, cfg, err := env.Load()
-		if err != nil {
+		if err := load("credential", "login", "prompt"); err != nil {
 			return 1, err
 		}
 
 		r := &remote{
 			executable: cmp.Or(executable, "ssh"), options: slices.Clone(o.sshOptions), host: peer.host,
-			quiet: o.Quiet || env.Quiet, auth: auth, cfg: cfg, interrupts: make(chan os.Signal, 2),
+			interrupts: make(chan os.Signal, 2),
 		}
 
 		if peer.user != "" {
@@ -424,72 +489,14 @@ Transfer mode (any option below; one remote host, upload or download, SFTP):
 			r.sftp = append(r.sftp, sftp.MaxConcurrentRequestsPerFile(o.requests))
 		}
 
-		t.Label, t.Exec = peer.host+":", func(ctx context.Context, command string) error {
-			if r.sudo != nil {
-				command = r.sudo.command(command)
-			}
+		t.Label = peer.host + ":"
 
-			var output lockedBuffer
+		ctx := app.Fork().With(config.Quiet, o.Quiet || app.LookupOr(config.Quiet, false))
+		defer func() { _ = ctx.Close() }()
 
-			cmd := r.command(false, command)
-			cmd.Stdout = &output
-
-			proc, err := r.start(ctx, cmd, &output)
-			if err != nil {
-				return err
-			}
-
-			_ = proc.stdin.Close()
-
-			err = proc.Wait()
-			if err != nil {
-				output.mu.Lock()
-				message := output.buf.String()
-				output.mu.Unlock()
-
-				return fmt.Errorf("%w: %s", err, strings.TrimSpace(message))
-			}
-
-			return nil
+		if _, err := ctx.Provide[transfer.Remote](r); err != nil {
+			return 1, err
 		}
-
-		t.Dial = func(ctx context.Context) (*sftp.Client, func() error, error) {
-			cmd := r.command(true, "sftp")
-			if r.sudo != nil {
-				cmd = r.command(false, r.sudo.command(sftpServerScript))
-			}
-
-			stdout, err := cmd.StdoutPipe()
-			if err != nil {
-				return nil, nil, err
-			}
-
-			proc, err := r.start(ctx, cmd, os.Stderr)
-			if err != nil {
-				_ = stdout.Close()
-
-				return nil, nil, err
-			}
-
-			client, err := sftp.NewClientPipe(stdout, proc.stdin, r.sftp...)
-
-			proc.ReleaseCancellation()
-
-			if err != nil {
-				_ = proc.stdin.Close()
-
-				return nil, nil, errors.Join(fmt.Errorf("SFTP session: %w", err), proc.Wait())
-			}
-
-			return client, func() error {
-				_ = client.Close()
-
-				return proc.Wait()
-			}, nil
-		}
-
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
 
 		signal.Notify(r.interrupts, os.Interrupt)
 		defer func() {
@@ -497,19 +504,21 @@ Transfer mode (any option below; one remote host, upload or download, SFTP):
 			close(r.interrupts)
 		}()
 
-		go func() {
+		_ = app.Go(func(_ context.Context) error {
 			if _, ok := <-r.interrupts; !ok {
-				return
+				return nil
 			}
 
-			cancel()
+			ctx.Stop(context.Canceled)
 
-			_ = caelum.Warn("interrupted, cleaning up; interrupt again to exit now")
+			_ = utils.HandleError(app, utils.WarningError{Message: "interrupted, cleaning up; interrupt again to exit now"})
 
 			if _, ok := <-r.interrupts; ok {
 				os.Exit(130)
 			}
-		}()
+
+			return nil
+		})
 
 		code, err := t.Run(ctx)
 		if ctx.Err() != nil {
@@ -526,7 +535,7 @@ Transfer mode (any option below; one remote host, upload or download, SFTP):
 
 	client := override
 	if client == "" {
-		if client, err = env.SSHPath(""); err != nil {
+		if client, err = sshPath(""); err != nil {
 			return 1, err
 		}
 	}
@@ -539,7 +548,7 @@ Transfer mode (any option below; one remote host, upload or download, SFTP):
 		}
 	}
 
-	spec, err := json.Marshal(Program{SSH: override, Sudo: o.sudoUser, Quiet: env.Quiet})
+	spec, err := json.Marshal(Program{SSH: override, Sudo: o.sudoUser, Quiet: app.LookupOr(config.Quiet, false)})
 	if err != nil {
 		return 1, err
 	}
@@ -547,7 +556,7 @@ Transfer mode (any option below; one remote host, upload or download, SFTP):
 	args = append(append([]string{"-S", self}, o.native...), o.operands...)
 	environ := append(os.Environ(), programEnv+"="+string(spec))
 
-	ctx := context.Background()
+	var ctx context.Context = app
 	if o.nativeRetry > 0 {
 		retryCtx, stop := signal.NotifyContext(ctx, os.Interrupt)
 		defer stop()
@@ -585,7 +594,7 @@ Transfer mode (any option below; one remote host, upload or download, SFTP):
 			cmd.WaitDelay = 2 * time.Second
 		}
 
-		code, err := ssh.RunNative(cmd)
+		code, err := ssh.RunNative(app, cmd)
 
 		if ctx.Err() != nil {
 			return 130, nil
@@ -595,7 +604,7 @@ Transfer mode (any option below; one remote host, upload or download, SFTP):
 			return code, err
 		}
 
-		if !o.Quiet && !env.Quiet {
+		if !o.Quiet && !app.LookupOr(config.Quiet, false) {
 			_, _ = fmt.Fprintf(os.Stderr, "sshw scp: exited with status %d; restarting copy in %s (%d retries remaining)\n", code, delay, remaining)
 		}
 
@@ -607,74 +616,4 @@ Transfer mode (any option below; one remote host, upload or download, SFTP):
 
 		delay = min(2*delay, 8*time.Second)
 	}
-}
-
-func LoadProgram() (*Program, error) {
-	spec, ok := os.LookupEnv(programEnv)
-	if !ok {
-		return nil, nil //nolint:nilnil // no scp program request is pending.
-	}
-
-	_ = os.Unsetenv(programEnv)
-
-	p := &Program{}
-	if err := json.Unmarshal([]byte(spec), p); err != nil {
-		return nil, fmt.Errorf("invalid %s: %w", programEnv, err)
-	}
-
-	return p, nil
-}
-
-func (p *Program) Run(args []string, env Environment) (int, error) {
-	host, index := ssh.Arguments(args).Destination()
-	if host == "" {
-		return 1, fmt.Errorf("unexpected scp SSH arguments %q", args)
-	}
-
-	executable, err := env.SSHPath(host)
-	if err != nil {
-		return 1, err
-	}
-
-	auth, cfg, err := env.Load()
-	if err != nil {
-		return 1, err
-	}
-
-	executable = cmp.Or(executable, "ssh")
-	quiet := p.Quiet || env.Quiet
-
-	if p.Sudo == "" {
-		cmd := exec.Command(executable, args...) //nolint:gosec // G204: runs the selected OpenSSH client for scp.
-
-		execution, err := ssh.Prepare(context.Background(), cmd, quiet, auth, cfg)
-		if err != nil {
-			return 1, err
-		}
-
-		return execution.Run(false)
-	}
-
-	r := &remote{quiet: quiet, auth: auth, cfg: cfg, sudo: newSudo(p.Sudo)}
-
-	opts, script := slices.Clone(args[:index]), strings.Join(args[index+1:], " ")
-	if i := slices.Index(opts, "-s"); i >= 0 {
-		opts = slices.Delete(opts, i, i+1)
-		script = sftpServerScript
-	}
-
-	cmd := exec.Command(executable, append(opts, args[index], r.sudo.command(script))...) //nolint:gosec // G204: runs the selected OpenSSH client for scp.
-	cmd.Stdout = os.Stdout
-
-	proc, err := r.start(context.Background(), cmd, os.Stderr)
-	if err != nil {
-		return 1, err
-	}
-
-	go func() {
-		_, _ = io.Copy(proc.stdin, os.Stdin)
-		_ = proc.stdin.Close()
-	}()
-
-	return utils.ExitCode(proc.Wait())
 }

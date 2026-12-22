@@ -17,13 +17,25 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/veynu/nodus/key"
+
 	"github.com/Sn0wo2/sshw/internal/config"
-	"github.com/Sn0wo2/sshw/internal/plugin"
+	"github.com/Sn0wo2/sshw/internal/plugins/credentials"
+	"github.com/Sn0wo2/sshw/internal/plugins/login"
+	"github.com/Sn0wo2/sshw/internal/plugins/prompt"
 	"github.com/Sn0wo2/sshw/internal/terminal"
 	"github.com/Sn0wo2/sshw/internal/utils"
+	"github.com/veynu/nodus"
 
 	"github.com/Sn0wo2/caelum"
 	"golang.org/x/term"
+)
+
+type ResolvePath func(host string) (string, error)
+
+var (
+	Binary = key.New[string]("ssh", "binary")
+	Mode   = key.New[Reconnect]("ssh", "reconnect")
 )
 
 type Arguments []string
@@ -154,17 +166,6 @@ func (args Arguments) Shell(ctx context.Context, executable string, mode Reconne
 	return result, options["controlpath"], nil
 }
 
-func (args Arguments) Run(executable string, quiet bool, auth plugin.Authentication, cfg config.Config) (int, error) {
-	cmd := exec.Command(executable, args...) //nolint:gosec // G204: runs the selected OpenSSH client.
-
-	execution, err := Prepare(context.Background(), cmd, quiet, auth, cfg)
-	if err != nil {
-		return 1, err
-	}
-
-	return execution.Run(true)
-}
-
 func (args Arguments) Destination() (string, int) {
 	return args.destination(true)
 }
@@ -225,31 +226,112 @@ func (args Arguments) destination(skipNative bool) (string, int) {
 }
 
 type Execution struct {
-	Prompt  plugin.PromptSession
+	Prompt  *prompt.Session
 	cmd     *exec.Cmd
-	ctx     context.Context
+	ctx     *nodus.Context
 	cleanup func()
 	release func() bool
 }
 
-func Prepare(ctx context.Context, cmd *exec.Cmd, quiet bool, auth plugin.Authentication, cfg config.Config) (*Execution, error) {
-	args := Arguments(cmd.Args[1:])
-	host, _ := args.Destination()
+type (
+	Inspect            func(*nodus.Context, string) (*HostAuthentication, error)
+	HostAuthentication struct {
+		Prompt      *prompt.Session
+		Explanation Explanation
+		login       *login.Login
+		local       []credentials.CredentialRule
+	}
+)
 
-	rules, err := auth.ForHost(host, quiet, cfg)
+type Explanation struct {
+	Hostname         string   `json:"hostname"`
+	Rules            []string `json:"rules"`
+	CredentialSource string   `json:"credential_source,omitempty"`
+	HostKeyPolicy    string   `json:"host_key_policy,omitempty"`
+}
+
+func ForHost(app *nodus.Context, host string) (*HostAuthentication, error) {
+	cfg, err := app.Require[config.Config]()
 	if err != nil {
 		return nil, err
 	}
 
-	execution := &Execution{Prompt: rules.Prompt, cmd: cmd, ctx: ctx}
+	login, _ := app.Get[*login.Login]()
 
-	if host != "" && auth.Login != nil && (len(cfg.Plugins["login"]) != 0 || slices.ContainsFunc(cfg.Hosts, func(host config.Host) bool {
+	a := &HostAuthentication{Explanation: Explanation{Hostname: host, Rules: []string{}}, login: login}
+	if host == "" {
+		return a, nil
+	}
+
+	entry, err := cfg.MatchHost(host)
+	if err != nil {
+		return nil, err
+	}
+
+	app = app.With(config.CurrentHost, entry)
+
+	var hasSecret bool
+
+	if login != nil {
+		if a.local, err = credentials.Rules[credentials.RuleConfig](app, "login"); err != nil {
+			return nil, fmt.Errorf("login: %w", err)
+		}
+
+		for _, rule := range a.local {
+			if rule.Manual {
+				a.Explanation.Rules = append(a.Explanation.Rules, "login:manual")
+			} else {
+				a.Explanation.Rules = append(a.Explanation.Rules, "login:auto")
+				hasSecret = true
+			}
+		}
+	}
+
+	if prompt, ok := app.Get[prompt.Prompt](); ok {
+		session, kinds, promptHasSecret, err := prompt.Open(app)
+		if err != nil {
+			return nil, fmt.Errorf("prompt: %w", err)
+		}
+
+		a.Prompt = session
+		a.Explanation.Rules = append(a.Explanation.Rules, kinds...)
+		hasSecret = hasSecret || promptHasSecret
+	}
+
+	if hasSecret {
+		a.Explanation.HostKeyPolicy = "openssh"
+		if store, ok := app.Get[credentials.Store](); ok {
+			a.Explanation.CredentialSource = store.Source()
+		}
+	}
+
+	return a, nil
+}
+
+func Prepare(app *nodus.Context, cmd *exec.Cmd) (*Execution, error) {
+	quiet := app.LookupOr(config.Quiet, false)
+	args := Arguments(cmd.Args[1:])
+	host, _ := args.Destination()
+
+	cfg, err := app.Require[config.Config]()
+	if err != nil {
+		return nil, err
+	}
+
+	rules, err := ForHost(app, host)
+	if err != nil {
+		return nil, err
+	}
+
+	execution := &Execution{Prompt: rules.Prompt, cmd: cmd, ctx: app}
+
+	if host != "" && rules.login != nil && (len(cfg.Plugins["login"]) != 0 || slices.ContainsFunc(cfg.Hosts, func(host config.Host) bool {
 		return len(host.Plugins["login"]) != 0
 	})) {
-		endpoints, err := loginEndpoints(ctx, cmd, args, host)
+		endpoints, err := loginEndpoints(app, cmd, args, host)
 		if err != nil {
 			if !quiet {
-				_ = caelum.Warn("Automatic login skipped: could not resolve OpenSSH configuration", caelum.Err(err))
+				_ = utils.HandleError(app, utils.WarningError{Message: "Automatic login skipped: could not resolve OpenSSH configuration", Fields: []caelum.Field{caelum.Err(err)}})
 			}
 
 			return execution, nil
@@ -266,7 +348,7 @@ func Prepare(ctx context.Context, cmd *exec.Cmd, quiet bool, auth plugin.Authent
 
 			if unsafe {
 				if !quiet {
-					_ = caelum.Warn("ProxyJump automatic login skipped: keyboard-interactive prompts cannot be attributed to a host")
+					_ = utils.HandleError(app, utils.WarningError{Message: "ProxyJump automatic login skipped: keyboard-interactive prompts cannot be attributed to a host"})
 				}
 
 				return execution, nil
@@ -275,28 +357,41 @@ func Prepare(ctx context.Context, cmd *exec.Cmd, quiet bool, auth plugin.Authent
 			for i, endpoint := range endpoints {
 				if endpoint.passwordPrompt == "" || counts[endpoint.passwordPrompt] != 1 {
 					if i == 0 {
-						rules.DisableLogin()
+						rules.local = nil
 					}
 
 					continue
 				}
 
-				scoped := rules
-				if i != 0 {
-					scoped, err = (plugin.Authentication{Login: auth.Login, Credentials: auth.Credentials}).ForHost(endpoint.host, quiet, cfg)
+				if i == 0 {
+					for j := range rules.local {
+						rules.local[j].LoginPrompt = endpoint.passwordPrompt
+					}
+				} else {
+					entry, err := cfg.MatchHost(endpoint.host)
 					if err != nil {
 						return nil, err
 					}
-				}
 
-				rules.CollectLogin(endpoint.passwordPrompt, scoped)
+					scoped, err := credentials.Rules[credentials.RuleConfig](app.With(config.CurrentHost, entry), "login")
+					if err != nil {
+						return nil, fmt.Errorf("login: %w", err)
+					}
+
+					for _, rule := range scoped {
+						rule.LoginPrompt = endpoint.passwordPrompt
+						rules.local = append(rules.local, rule)
+					}
+				}
 			}
 		}
 	}
 
-	execution.cleanup, err = rules.ConfigureAskpass(cmd)
-	if err != nil {
-		return nil, err
+	if slices.ContainsFunc(rules.local, func(rule credentials.CredentialRule) bool { return !rule.Manual }) {
+		execution.cleanup, err = rules.login.Configure(app, cmd, rules.local)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	return execution, nil
@@ -307,21 +402,23 @@ func (e *Execution) Run(interactive bool) (int, error) {
 		defer e.Close()
 
 		if term.IsTerminal(int(os.Stdin.Fd())) {
-			restore, err := terminal.Raw()
-			if err != nil {
+			ctx := e.ctx.Fork()
+			defer func() { _ = ctx.Close() }()
+
+			if err := terminal.Raw(ctx); err != nil {
 				return 1, err
 			}
-			defer restore()
 
 			size := terminal.CurrentSize()
 
-			s, err := startTerminal(e.cmd, size, e.Prompt, os.Stdout, term.IsTerminal(int(os.Stdout.Fd())))
+			s, err := startTerminal(ctx, e.cmd, size, e.Prompt, os.Stdout, term.IsTerminal(int(os.Stdout.Fd())))
 			if err != nil {
 				return 1, err
 			}
 
 			defer func() { _ = s.pty.Close() }()
-			defer terminal.WatchSize(size, func(size terminal.Size) { _ = s.pty.Resize(size) })()
+
+			terminal.WatchSize(ctx, size, func(size terminal.Size) { _ = s.pty.Resize(size) })
 
 			if s.notice != nil {
 				defer func() { _ = s.notice.Clear() }()
@@ -485,9 +582,7 @@ func (e *Execution) Start(start func(*exec.Cmd) error) error {
 		return err
 	}
 
-	if e.ctx != nil && e.ctx.Done() != nil {
-		e.release = context.AfterFunc(e.ctx, func() { _ = e.cmd.Process.Kill() })
-	}
+	e.release = context.AfterFunc(e.ctx, func() { _ = e.cmd.Process.Kill() })
 
 	return nil
 }
@@ -514,6 +609,6 @@ func (e *Execution) Close() {
 	}
 }
 
-func RunNative(cmd *exec.Cmd) (int, error) {
-	return (&Execution{cmd: cmd}).Run(false)
+func RunNative(ctx *nodus.Context, cmd *exec.Cmd) (int, error) {
+	return (&Execution{cmd: cmd, ctx: ctx}).Run(false)
 }

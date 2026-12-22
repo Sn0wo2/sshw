@@ -2,6 +2,7 @@ package session
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -15,7 +16,9 @@ import (
 	"time"
 	"uuid"
 
-	"github.com/Sn0wo2/sshw/internal/plugin"
+	"github.com/Sn0wo2/caelum"
+	"github.com/veynu/nodus"
+
 	"github.com/Sn0wo2/sshw/internal/ssh"
 	"github.com/Sn0wo2/sshw/internal/terminal"
 	"github.com/Sn0wo2/sshw/internal/utils"
@@ -42,7 +45,14 @@ type share struct {
 	drained  chan struct{}
 }
 
-func start(m *ssh.Managed, notice io.Writer, destination, mux string, notify func(plugin.SessionEvent)) (*share, error) {
+func start(connected ssh.Connected, notice io.Writer) (*share, error) {
+	ctx := connected.Context
+
+	m, err := ctx.Require[*ssh.Managed]()
+	if err != nil {
+		return nil, err
+	}
+
 	dir, err := socket.PrivateDir()
 	if err != nil {
 		return nil, err
@@ -50,7 +60,7 @@ func start(m *ssh.Managed, notice io.Writer, destination, mux string, notify fun
 
 	id := uuid.New().String()
 
-	info, err := json.Marshal(Info{ID: id, Destination: destination, Mux: mux})
+	info, err := json.Marshal(Info{ID: id, Destination: connected.Destination, Mux: connected.Mux})
 	if err != nil {
 		return nil, err
 	}
@@ -60,29 +70,70 @@ func start(m *ssh.Managed, notice io.Writer, destination, mux string, notify fun
 		return nil, err
 	}
 
-	if _, err := fmt.Fprintf(notice, "Session: %s  Mux: %s\r\n", id, mux); err != nil {
+	if _, err := fmt.Fprintf(notice, "Session: %s  Mux: %s\r\n", id, connected.Mux); err != nil {
 		_ = listener.Close()
 
 		return nil, err
 	}
 
-	if notify != nil {
-		notify(plugin.SessionEvent{Kind: plugin.SessionStarted, ID: id})
-	}
+	_ = ctx.Emit(ssh.SessionEvent{Kind: ssh.SessionStarted, ID: id})
 
-	s := &share{listener: listener, input: m.Stdin()}
+	s := &share{listener: listener, input: m}
 
 	info = append(info, '\n')
 
-	forward := func(conn net.Conn, sub *ssh.Subscription, drained chan struct{}) {
-		defer func() {
-			_ = conn.Close()
-			sub.Close()
+	handle := func(conn net.Conn) {
+		defer func() { _ = conn.Close() }()
 
-			s.mu.Lock()
-			s.peer = nil
+		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+
+		var request [1]byte
+		if _, err := io.ReadFull(conn, request[:]); err != nil {
+			return
+		}
+
+		if request[0] == requestInfo {
+			_, _ = conn.Write(info)
+
+			return
+		}
+
+		s.mu.Lock()
+		if s.listener == nil {
 			s.mu.Unlock()
-		}()
+
+			return
+		}
+
+		if request[0] == requestRevoke {
+			s.closeLocked()
+			s.mu.Unlock()
+
+			_, _ = conn.Write([]byte{1})
+
+			return
+		}
+
+		if request[0] != requestAttach || s.peer != nil {
+			s.mu.Unlock()
+
+			return
+		}
+
+		drained := make(chan struct{})
+		s.peer, s.drained = conn, drained
+
+		s.mu.Unlock()
+		defer func() { s.mu.Lock(); s.peer = nil; s.mu.Unlock() }()
+
+		chunks, sub, err := m.SubscribeStdout()
+		if err != nil {
+			close(drained)
+
+			return
+		}
+
+		defer func() { _ = sub.Close() }()
 
 		if _, err := conn.Write([]byte{1}); err != nil {
 			close(drained)
@@ -90,9 +141,7 @@ func start(m *ssh.Managed, notice io.Writer, destination, mux string, notify fun
 			return
 		}
 
-		if notify != nil {
-			notify(plugin.SessionEvent{Kind: plugin.SessionAttached, ID: id})
-		}
+		_ = ctx.Emit(ssh.SessionEvent{Kind: ssh.SessionAttached, ID: id})
 
 		_ = conn.SetDeadline(time.Time{})
 
@@ -105,8 +154,8 @@ func start(m *ssh.Managed, notice io.Writer, destination, mux string, notify fun
 				dropped bool
 			)
 
-			for p := range sub.Chunks() {
-				if dropped = len(p) >= droppedOutput; dropped {
+			for p := range chunks {
+				if dropped = p == nil || len(p) >= droppedOutput; dropped {
 					break
 				}
 
@@ -114,18 +163,15 @@ func start(m *ssh.Managed, notice io.Writer, destination, mux string, notify fun
 
 				binary.BigEndian.PutUint16(length[:], uint16(len(p))) //nolint:gosec // The frame length is bounded above.
 
-				if _, err := conn.Write(length[:]); err != nil {
-					return
-				}
-
-				if _, err := conn.Write(p); err != nil {
+				frame := net.Buffers{length[:], p}
+				if _, err := frame.WriteTo(conn); err != nil {
 					return
 				}
 			}
 
 			clear(length[:])
 
-			if dropped || sub.Lagged() {
+			if dropped {
 				binary.BigEndian.PutUint16(length[:], droppedOutput)
 			}
 
@@ -149,72 +195,44 @@ func start(m *ssh.Managed, notice io.Writer, destination, mux string, notify fun
 		}
 	}
 
-	handle := func(conn net.Conn) {
-		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+	context.AfterFunc(ctx, s.close)
 
-		var request [1]byte
-		if _, err := io.ReadFull(conn, request[:]); err != nil {
-			_ = conn.Close()
-
-			return
-		}
-
-		if request[0] == requestInfo {
-			_, _ = conn.Write(info)
-			_ = conn.Close()
-
-			return
-		}
-
-		s.mu.Lock()
-
-		if s.listener != nil && request[0] == requestAttach && s.peer == nil {
-			s.peer = conn
-			drained := make(chan struct{})
-			s.drained = drained
-			sub := m.SubscribeStdout()
-			s.mu.Unlock()
-
-			go forward(conn, sub, drained)
-
-			return
-		}
-
-		revoke := s.listener != nil && request[0] == requestRevoke
-		if revoke {
-			s.closeLocked()
-		}
-
-		s.mu.Unlock()
-
-		if revoke {
-			_, _ = conn.Write([]byte{1})
-		}
-
-		_ = conn.Close()
-	}
-
-	go func() {
+	if err := ctx.Go(func(task context.Context) error {
 		slots := make(chan struct{}, 16)
 
 		for {
 			conn, err := listener.Accept()
 			if err != nil {
-				return
+				if errors.Is(err, net.ErrClosed) {
+					return nil
+				}
+
+				return utils.WarningError{Message: "local session unavailable", Fields: []caelum.Field{caelum.Err(err)}}
 			}
 
 			select {
 			case slots <- struct{}{}:
-				go func() {
+				if err := ctx.Go(func(worker context.Context) error {
 					defer func() { <-slots }()
+					defer context.AfterFunc(worker, func() { _ = conn.Close() })()
 
 					handle(conn)
-				}()
+
+					return nil
+				}); err != nil {
+					_ = conn.Close()
+
+					return task.Err()
+				}
 			default:
 				_ = conn.Close()
 			}
 		}
-	}()
+	}); err != nil {
+		s.close()
+
+		return nil, err
+	}
 
 	return s, nil
 }
@@ -266,8 +284,7 @@ func (s *share) write(p []byte, peer net.Conn) (int, error) {
 	defer s.writeMu.Unlock()
 
 	s.mu.Lock()
-	attached := s.listener != nil && s.peer != nil
-	blocked := attached && peer != s.peer || !attached && peer != nil
+	blocked := peer != s.peer || peer != nil && s.listener == nil
 	s.mu.Unlock()
 
 	if blocked {
@@ -277,8 +294,8 @@ func (s *share) write(p []byte, peer net.Conn) (int, error) {
 	return s.input.Write(p)
 }
 
-func Revoke(id string) error {
-	conn, err := request(id, requestRevoke)
+func Revoke(ctx *nodus.Context, id string) error {
+	conn, err := request(ctx, id, requestRevoke)
 	if err == nil {
 		_ = conn.Close()
 	}
@@ -286,24 +303,22 @@ func Revoke(id string) error {
 	return err
 }
 
-func Attach(id string) error {
+func Attach(ctx *nodus.Context, id string) error {
 	const attachIdle = 3 * time.Second
 
-	conn, err := request(id, requestAttach)
+	conn, err := request(ctx, id, requestAttach)
 	if err != nil {
 		return err
 	}
 
 	defer func() { _ = conn.Close() }()
+	defer context.AfterFunc(ctx, func() { _ = conn.Close() })()
 
 	_ = conn.SetDeadline(time.Time{})
 
-	restore, err := terminal.Raw()
-	if err != nil {
+	if err := terminal.Raw(ctx); err != nil {
 		return err
 	}
-
-	defer restore()
 
 	var inputEOF atomic.Bool
 
@@ -387,7 +402,7 @@ func Attach(id string) error {
 	}
 }
 
-func request(id string, kind byte) (net.Conn, error) {
+func request(ctx *nodus.Context, id string, kind byte) (net.Conn, error) {
 	sessionID, err := uuid.Parse(id)
 	if err != nil {
 		return nil, errors.New("invalid session ID")
@@ -398,7 +413,7 @@ func request(id string, kind byte) (net.Conn, error) {
 		return nil, err
 	}
 
-	conn, err := net.DialTimeout("unix", filepath.Join(dir, sessionID.String()), 3*time.Second)
+	conn, err := (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, "unix", filepath.Join(dir, sessionID.String()))
 	if err != nil {
 		return nil, err
 	}

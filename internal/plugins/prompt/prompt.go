@@ -9,22 +9,23 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/Sn0wo2/caelum"
+	"github.com/veynu/nodus"
+
 	"github.com/Sn0wo2/sshw/internal/config"
-	"github.com/Sn0wo2/sshw/internal/plugin"
+	"github.com/Sn0wo2/sshw/internal/plugins/credentials"
 	"github.com/Sn0wo2/sshw/internal/utils"
 	"github.com/charmbracelet/x/ansi/parser"
 )
 
 type ruleConfig struct {
-	plugin.RuleConfig
+	credentials.RuleConfig
 
 	Hint     string
 	Triggers []string
 }
 
 type rule struct {
-	plugin.CredentialRule
+	credentials.CredentialRule
 	hint     string
 	triggers []string
 }
@@ -42,17 +43,16 @@ func (r ruleConfig) Compile(defaultLimit int) (rule, error) {
 	return rule{CredentialRule: compiled, hint: r.Hint, triggers: r.Triggers}, nil
 }
 
-type prompt struct{}
+func (p Prompt) Enable(ctx *nodus.Context) error {
+	_, err := ctx.Provide(p)
 
-func Definition() plugin.Definition {
-	return plugin.Definition{
-		Metadata: plugin.Metadata{ID: "prompt", Description: "Respond to user-defined remote prompts", DefaultOn: true},
-		New:      func() *plugin.Capabilities { return &plugin.Capabilities{Prompt: prompt{}} },
-	}
+	return err
 }
 
-func (prompt) Open(global, host config.PluginConfig, quiet bool, get func(string) ([]byte, error)) (plugin.PromptSession, []string, bool, error) {
-	rules, err := plugin.Rules[ruleConfig](global, host)
+type Prompt struct{}
+
+func (Prompt) Open(ctx *nodus.Context) (*Session, []string, bool, error) {
+	rules, err := credentials.Rules[ruleConfig](ctx, "prompt")
 	if len(rules) == 0 || err != nil {
 		return nil, nil, false, err
 	}
@@ -70,21 +70,21 @@ func (prompt) Open(global, host config.PluginConfig, quiet bool, get func(string
 		hasSecret = hasSecret || rule.Name != ""
 	}
 
-	return &session{quiet: quiet, rules: rules, get: get}, kinds, hasSecret, nil
+	return &Session{ctx: ctx, rules: rules}, kinds, hasSecret, nil
 }
 
-type session struct {
-	mu      sync.Mutex
-	quiet   bool
-	rules   []rule
-	get     func(string) ([]byte, error)
+type Session struct {
+	mu    sync.Mutex
+	ctx   *nodus.Context
+	rules []rule
+
 	buffer  []byte
 	state   parser.State
 	utf8    int
 	pending *rule
 }
 
-func (s *session) Feed(p []byte, send func([]byte) error, hint func(string) bool) {
+func (s *Session) Feed(p []byte, send func([]byte) error, hint func(string) bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -139,7 +139,7 @@ func (s *session) Feed(p []byte, send func([]byte) error, hint func(string) bool
 	}
 }
 
-func (s *session) Input(p []byte, send func([]byte) error) error {
+func (s *Session) Input(p []byte, send func([]byte) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -164,7 +164,7 @@ func (s *session) Input(p []byte, send func([]byte) error) error {
 // chunks are dropped whole. The second result reports whether p contributed
 // new printable content, which means any prompt offered earlier has left the
 // screen.
-func (s *session) strip(p []byte) ([]byte, bool) {
+func (s *Session) strip(p []byte) ([]byte, bool) {
 	out := make([]byte, 0, len(p))
 
 	for _, b := range p {
@@ -211,7 +211,7 @@ func (s *session) strip(p []byte) ([]byte, bool) {
 	return out, !s.blank(out)
 }
 
-func (s *session) blank(p []byte) bool {
+func (s *Session) blank(p []byte) bool {
 	for _, b := range p {
 		if b > ' ' {
 			return false
@@ -266,23 +266,25 @@ func keys(p []byte) []byte {
 	return out
 }
 
-func (s *session) submit(rule *rule, send func([]byte) error) bool {
-	secret, err := s.get(rule.Name)
-	defer clear(secret)
+func (s *Session) submit(rule *rule, send func([]byte) error) bool {
+	if store, ok := s.ctx.Get[credentials.Store](); ok {
+		secret, err := store.Get(s.ctx, rule.Name)
+		defer clear(secret)
 
-	if err == nil && utils.SingleLine(secret) {
-		line := slices.Concat(secret, []byte{'\r'})
-		defer clear(line)
+		if err == nil {
+			line := slices.Concat(secret, []byte{'\r'})
+			defer clear(line)
 
-		if send(line) == nil {
-			rule.Remaining--
+			if send(line) == nil {
+				rule.Remaining--
 
-			return true
+				return true
+			}
 		}
 	}
 
-	if !s.quiet {
-		_ = caelum.Warn("Could not send the credential for the remote prompt")
+	if !s.ctx.LookupOr(config.Quiet, false) {
+		_ = utils.HandleError(s.ctx, utils.WarningError{Message: "Could not send the credential for the remote prompt"})
 	}
 
 	return false

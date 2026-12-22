@@ -9,23 +9,25 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/veynu/nodus"
+
 	"github.com/charmbracelet/x/ansi"
 
-	"github.com/Sn0wo2/sshw/internal/plugin"
+	"github.com/Sn0wo2/sshw/internal/plugins/prompt"
 	"github.com/Sn0wo2/sshw/internal/terminal"
 )
 
 type terminalSession struct {
 	sender
 
-	rules  plugin.PromptSession
+	rules  *prompt.Session
 	output diagnosticOutput
 	notice *notice
 	pty    *terminal.Terminal
 }
 
-func startTerminal(cmd *exec.Cmd, size terminal.Size, rules plugin.PromptSession, out io.Writer, notices bool) (*terminalSession, error) {
-	t, err := terminal.Start(cmd, size)
+func startTerminal(ctx *nodus.Context, cmd *exec.Cmd, size terminal.Size, rules *prompt.Session, out io.Writer, notices bool) (*terminalSession, error) {
+	t, err := terminal.Start(ctx, cmd, size)
 	if err != nil {
 		return nil, err
 	}

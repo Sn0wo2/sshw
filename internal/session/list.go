@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"time"
 	"uuid"
+
+	"github.com/veynu/nodus"
 )
 
 type Info struct {
@@ -16,7 +18,7 @@ type Info struct {
 	Mux         string `json:"mux"`
 }
 
-func List() ([]Info, error) {
+func List(ctx *nodus.Context) ([]Info, error) {
 	dir, err := socket.PrivateDir()
 	if err != nil {
 		return nil, err
@@ -30,12 +32,16 @@ func List() ([]Info, error) {
 	items := make([]Info, 0)
 
 	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
 		name := entry.Name()
 		if id, err := uuid.Parse(name); entry.IsDir() || err != nil || id.String() != name {
 			continue
 		}
 
-		conn, err := net.DialTimeout("unix", filepath.Join(dir, name), 200*time.Millisecond)
+		conn, err := (&net.Dialer{Timeout: 200 * time.Millisecond}).DialContext(ctx, "unix", filepath.Join(dir, name))
 		if err != nil {
 			continue
 		}

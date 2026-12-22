@@ -1,26 +1,27 @@
 package terminal
 
 import (
+	"context"
 	"errors"
 	"io"
 	"os"
 	"time"
 
+	"github.com/veynu/nodus"
+
 	"github.com/aymanbagabas/go-pty"
 	"golang.org/x/sys/windows"
 )
 
-func WatchSize(size Size, update func(Size)) func() {
-	done := make(chan struct{})
-
-	go func() {
+func WatchSize(ctx *nodus.Context, size Size, update func(Size)) {
+	_ = ctx.Go(func(ctx context.Context) error {
 		ticker := time.NewTicker(250 * time.Millisecond)
 		defer ticker.Stop()
 
 		for {
 			select {
-			case <-done:
-				return
+			case <-ctx.Done():
+				return nil
 			case <-ticker.C:
 				if next := CurrentSize(); next != size {
 					size = next
@@ -28,9 +29,7 @@ func WatchSize(size Size, update func(Size)) func() {
 				}
 			}
 		}
-	}()
-
-	return func() { close(done) }
+	})
 }
 
 func enableOutput() func() {

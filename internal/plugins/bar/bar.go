@@ -10,22 +10,38 @@ import (
 	"strings"
 	"time"
 
+	"github.com/veynu/nodus"
+	"github.com/veynu/nodus/event"
+	"github.com/veynu/nodus/plugin"
+
 	"github.com/Sn0wo2/sshw/internal/config"
-	"github.com/Sn0wo2/sshw/internal/plugin"
+	"github.com/Sn0wo2/sshw/internal/plugins/renderer"
+	"github.com/Sn0wo2/sshw/internal/ssh"
 	"github.com/Sn0wo2/sshw/internal/utils"
 
 	"github.com/gofrs/flock"
 )
 
-type Bar struct {
-	interval, timeout time.Duration
-	command           string
+var Factory plugin.Factory = func() plugin.Plugin {
+	return plugin.Func(Enable)
 }
 
-func (b *Bar) Configure(cfg config.PluginConfig) error {
-	settings := struct{ Interval, Timeout, Command string }{
-		Interval: "5s", Timeout: "3s",
-		Command: `exec env "PATH=/bin:$PATH" bash --noprofile --norc -c '` + strings.ReplaceAll(`export LC_ALL=C
+func Enable(ctx *nodus.Context) error {
+	render, err := ctx.Require[*renderer.Renderer]()
+	if err != nil {
+		return err
+	}
+
+	_, err = ctx.Listen(func(view renderer.Attached) error {
+		if !view.Active {
+			_, err := config.Decode(view.Context, "bar", nil, nil)
+
+			return err
+		}
+
+		settings := struct{ Interval, Timeout, Command string }{
+			Interval: "5s", Timeout: "3s",
+			Command: `exec env "PATH=/bin:$PATH" bash --noprofile --norc -c '` + strings.ReplaceAll(`export LC_ALL=C
 emit() {
   [ -n "$1" ] || return 0
   printf '%s%s' "$gap" "$1"
@@ -55,31 +71,53 @@ Darwin)
   ;;
 esac
 emit "$(df -P / | awk 'NR==2 && $5 ~ /^[0-9]+%$/ { printf "Disk %s",$5 }')"`, "'", `'"'"'`) + "'",
-	}
-	if err := config.DecodePlugin(cfg, &settings); err != nil {
+		}
+		if on, err := config.Decode(view.Context, "bar", &settings, nil); err != nil || !on {
+			return err
+		}
+
+		interval, err := utils.PositiveDuration("plugin bar: Interval", settings.Interval)
+		if err != nil {
+			return err
+		}
+
+		timeout, err := utils.PositiveDuration("plugin bar: Timeout", settings.Timeout)
+		if err != nil {
+			return err
+		}
+
+		if strings.TrimSpace(settings.Command) == "" {
+			return errors.New("plugin bar: Command must not be empty")
+		}
+
+		b := Bar{render: render, interval: interval, timeout: timeout, command: settings.Command}
+		_, err = view.Listen(func(ssh.Connected) error {
+			session, err := view.Require[*ssh.Managed]()
+			if err != nil {
+				return err
+			}
+
+			return view.Go(func(ctx context.Context) error {
+				key, exec := session.SharedExec()
+				b.Collect(ctx, key, exec)
+
+				return nil
+			})
+		}, event.Options{Priority: 1})
+
 		return err
-	}
+	})
 
-	interval, err := (utils.Duration{}).Positive("plugin bar: Interval", settings.Interval)
-	if err != nil {
-		return err
-	}
-
-	timeout, err := (utils.Duration{}).Positive("plugin bar: Timeout", settings.Timeout)
-	if err != nil {
-		return err
-	}
-
-	if strings.TrimSpace(settings.Command) == "" {
-		return errors.New("plugin bar: Command must not be empty")
-	}
-
-	*b = Bar{interval: interval, timeout: timeout, command: settings.Command}
-
-	return nil
+	return err
 }
 
-func (b *Bar) Collect(ctx context.Context, render plugin.Renderer, key string, exec func(context.Context, string) ([]byte, error)) {
+type Bar struct {
+	render            *renderer.Renderer
+	interval, timeout time.Duration
+	command           string
+}
+
+func (b *Bar) Collect(ctx context.Context, key string, exec func(context.Context, string) ([]byte, error)) {
 	sample := func() string {
 		ctx, cancel := context.WithTimeout(ctx, b.timeout)
 		defer cancel()
@@ -122,7 +160,7 @@ func (b *Bar) Collect(ctx context.Context, render plugin.Renderer, key string, e
 			_ = collector.Close()
 		}()
 
-		return b.run(ctx, render, func() (string, error) {
+		return b.run(ctx, func() (string, error) {
 			if !owner {
 				locked, err := collector.TryLock()
 				if err != nil {
@@ -166,12 +204,12 @@ func (b *Bar) Collect(ctx context.Context, render plugin.Renderer, key string, e
 	}
 
 	if key == "" || runShared() != nil && ctx.Err() == nil {
-		_ = b.run(ctx, render, func() (string, error) { return sample(), nil })
+		_ = b.run(ctx, func() (string, error) { return sample(), nil })
 	}
 }
 
-func (b *Bar) run(ctx context.Context, render plugin.Renderer, sample func() (string, error)) error {
-	widget, err := render.Mount("bar")
+func (b *Bar) run(ctx context.Context, sample func() (string, error)) error {
+	widget, err := b.render.Mount("bar")
 	if err != nil {
 		return err
 	}

@@ -2,7 +2,6 @@ package scp
 
 import (
 	"bytes"
-	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -13,9 +12,10 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/Sn0wo2/sshw/internal/config"
-	"github.com/Sn0wo2/sshw/internal/plugin"
+	"github.com/Sn0wo2/sshw/internal/plugins/login/askpass"
+
 	"github.com/Sn0wo2/sshw/internal/ssh"
+	"github.com/veynu/nodus"
 
 	"github.com/pkg/sftp"
 )
@@ -24,12 +24,74 @@ type remote struct {
 	executable string
 	options    []string
 	host       string
-	quiet      bool
-	auth       plugin.Authentication
-	cfg        config.Config
+
 	sudo       *sudo
 	interrupts chan os.Signal
 	sftp       []sftp.ClientOption
+}
+
+func (r *remote) Exec(ctx *nodus.Context, command string) error {
+	if r.sudo != nil {
+		command = r.sudo.command(command)
+	}
+
+	var output lockedBuffer
+
+	cmd := r.command(false, command)
+	cmd.Stdout = &output
+
+	proc, err := r.start(ctx, cmd, &output)
+	if err != nil {
+		return err
+	}
+
+	_ = proc.stdin.Close()
+
+	err = proc.Wait()
+	if err != nil {
+		output.mu.Lock()
+		message := output.buf.String()
+		output.mu.Unlock()
+
+		return fmt.Errorf("%w: %s", err, strings.TrimSpace(message))
+	}
+
+	return nil
+}
+
+func (r *remote) Dial(ctx *nodus.Context) (*sftp.Client, func() error, error) {
+	cmd := r.command(true, "sftp")
+	if r.sudo != nil {
+		cmd = r.command(false, r.sudo.command(sftpServerScript))
+	}
+
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, nil, err
+	}
+
+	proc, err := r.start(ctx, cmd, os.Stderr)
+	if err != nil {
+		_ = stdout.Close()
+
+		return nil, nil, err
+	}
+
+	client, err := sftp.NewClientPipe(stdout, proc.stdin, r.sftp...)
+
+	proc.ReleaseCancellation()
+
+	if err != nil {
+		_ = proc.stdin.Close()
+
+		return nil, nil, errors.Join(fmt.Errorf("SFTP session: %w", err), proc.Wait())
+	}
+
+	return client, func() error {
+		_ = client.Close()
+
+		return proc.Wait()
+	}, nil
 }
 
 type process struct {
@@ -49,8 +111,8 @@ func (r *remote) command(subsystem bool, remoteCommand string) *exec.Cmd {
 	return exec.Command(r.executable, append(args, "--", r.host, remoteCommand)...) //nolint:gosec // G204: runs the selected OpenSSH client.
 }
 
-func (r *remote) start(ctx context.Context, cmd *exec.Cmd, errOut io.Writer) (*process, error) {
-	execution, err := ssh.Prepare(ctx, cmd, r.quiet, r.auth, r.cfg)
+func (r *remote) start(ctx *nodus.Context, cmd *exec.Cmd, errOut io.Writer) (*process, error) {
+	execution, err := ssh.Prepare(ctx, cmd)
 	if err != nil {
 		return nil, err
 	}
@@ -105,7 +167,7 @@ func (r *remote) start(ctx context.Context, cmd *exec.Cmd, errOut io.Writer) (*p
 
 	var rest io.Reader
 
-	ready, prefix := []byte(r.sudo.prefix()+"ready\n"), []byte(r.sudo.prefix())
+	ready, prefix := []byte(r.sudo.prefix+"ready\n"), []byte(r.sudo.prefix)
 
 	var (
 		buf     []byte
@@ -114,6 +176,8 @@ func (r *remote) start(ctx context.Context, cmd *exec.Cmd, errOut io.Writer) (*p
 	)
 
 	chunk := make([]byte, 4096)
+
+	passwordPrompt := regexp.MustCompile(`(?i)password[^\n]*:\s*$`)
 
 handshake:
 	for {
@@ -148,7 +212,7 @@ handshake:
 			} else {
 				begin := bytes.LastIndexByte(buf, '\n') + 1
 
-				pstart, pend, pok = begin, len(buf), regexp.MustCompile(`(?i)password[^\n]*:\s*$`).Match(buf[begin:])
+				pstart, pend, pok = begin, len(buf), passwordPrompt.Match(buf[begin:])
 			}
 
 			if !pok {
@@ -172,7 +236,18 @@ handshake:
 			} else {
 				clear(r.sudo.cached)
 				r.sudo.cached = nil
-				secret, aerr = r.sudo.ask(prompt, execution.Prompt)
+
+				if execution.Prompt != nil {
+					execution.Prompt.Feed([]byte(prompt), func(p []byte) error {
+						secret = bytes.Clone(bytes.TrimRight(p, "\r\n"))
+
+						return nil
+					}, nil)
+				}
+
+				if secret == nil {
+					secret, aerr = askpass.Console(prompt)
+				}
 			}
 			r.sudo.mu.Unlock()
 

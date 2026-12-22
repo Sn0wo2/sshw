@@ -3,22 +3,25 @@
 package terminal
 
 import (
+	"context"
 	"errors"
 	"io"
 	"os"
 	"os/signal"
 	"syscall"
 
+	"github.com/veynu/nodus"
+
 	"github.com/aymanbagabas/go-pty"
 )
 
-func WatchSize(size Size, update func(Size)) func() {
+func WatchSize(ctx *nodus.Context, size Size, update func(Size)) {
 	sig := make(chan os.Signal, 1)
-	done := make(chan struct{})
 
-	signal.Notify(sig, syscall.SIGWINCH)
+	_ = ctx.Go(func(ctx context.Context) error {
+		signal.Notify(sig, syscall.SIGWINCH)
+		defer signal.Stop(sig)
 
-	go func() {
 		for {
 			if next := CurrentSize(); next != size {
 				size = next
@@ -26,17 +29,12 @@ func WatchSize(size Size, update func(Size)) func() {
 			}
 
 			select {
-			case <-done:
-				return
+			case <-ctx.Done():
+				return nil
 			case <-sig:
 			}
 		}
-	}()
-
-	return func() {
-		signal.Stop(sig)
-		close(done)
-	}
+	})
 }
 
 func enableOutput() func() { return func() {} }
