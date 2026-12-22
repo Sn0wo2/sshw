@@ -1,3 +1,5 @@
+//go:build !sshw_minimal || sshw_scp
+
 package transfer
 
 import (

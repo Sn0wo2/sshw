@@ -1,4 +1,4 @@
-//go:build !windows
+//go:build !windows && (!sshw_minimal || sshw_scp)
 
 package transfer
 

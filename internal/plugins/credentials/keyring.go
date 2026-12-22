@@ -1,3 +1,5 @@
+//go:build !sshw_minimal || sshw_keyring
+
 package credentials
 
 import (

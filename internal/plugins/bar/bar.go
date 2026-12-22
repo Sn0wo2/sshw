@@ -1,3 +1,5 @@
+//go:build !sshw_minimal || sshw_bar
+
 package bar
 
 import (
