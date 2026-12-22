@@ -237,9 +237,7 @@ func (f sitesFormat) Marshal(targets []Target) ([]byte, error) {
 		endpoints = make(map[string]Target, len(targets))
 
 		for _, target := range targets {
-			if representable(target.Name) {
-				endpoints[target.Name] = target
-			}
+			endpoints[target.Name] = target
 		}
 	}
 
@@ -247,10 +245,6 @@ func (f sitesFormat) Marshal(targets []Target) ([]byte, error) {
 	sections := make(map[string]string, len(targets))
 
 	for _, target := range targets {
-		if !representable(target.Name) {
-			continue
-		}
-
 		host, user, number, err := target.siteFields()
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", f.source, err)

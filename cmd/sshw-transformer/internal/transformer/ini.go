@@ -84,10 +84,6 @@ func (mobaXtermFormat) Marshal(targets []Target) ([]byte, error) {
 	unescape := strings.NewReplacer("__PERCENT__", "%", "__PIPE__", "|", "__DIEZE__", "#", "__PTVIRG__", ";", "__DBLQUO__", `"`)
 
 	for _, target := range targets {
-		if !representable(target.Name) {
-			continue
-		}
-
 		host, user, port, err := target.siteFields()
 		if err != nil {
 			return nil, err
@@ -109,23 +105,32 @@ func (mobaXtermFormat) Marshal(targets []Target) ([]byte, error) {
 	return output, nil
 }
 
-type secureCRTFormat struct{}
+type sessionINI string
 
-func (secureCRTFormat) Parse(input io.Reader) ([]Target, error) {
+func (format sessionINI) Parse(input io.Reader) ([]Target, error) {
 	text, err := readText(input)
 	if err != nil {
 		return nil, err
 	}
 
 	var (
-		protocol, host, user, port, identity string
-		useGlobalKey                         bool
+		section, protocol, host, user, connectionUser, port, identity string
+		hasSSHKey, useGlobalKey                                       bool
 	)
+
+	xshell := format == "xshell"
 
 	skip := 0
 
 	for line := range strings.SplitSeq(text, "\n") {
-		if skip > 0 {
+		if xshell {
+			line = strings.TrimSpace(line)
+			if name, ok := iniSection(line); ok {
+				section = strings.ToLower(name)
+
+				continue
+			}
+		} else if skip > 0 {
 			if trimmed := strings.TrimLeft(line, " \t"); len(trimmed) != len(line) {
 				skip--
 
@@ -142,7 +147,27 @@ func (secureCRTFormat) Parse(input io.Reader) ([]Target, error) {
 
 		value = strings.TrimSpace(value)
 
-		switch strings.ToLower(strings.TrimSpace(key)) {
+		key = strings.ToLower(strings.TrimSpace(key))
+		if xshell {
+			switch section + "/" + key {
+			case "connection/protocol":
+				protocol = value
+			case "connection/host":
+				host = value
+			case "connection/port":
+				port = value
+			case "connection/username":
+				connectionUser = value
+			case "connection:authentication/username", "authentication/username":
+				user = value
+			case "connection:authentication/privatekey", "authentication/privatekey":
+				hasSSHKey = hasSSHKey || value != ""
+			}
+
+			continue
+		}
+
+		switch key {
 		case `s:"protocol name"`:
 			protocol = value
 		case `s:"hostname"`:
@@ -162,21 +187,33 @@ func (secureCRTFormat) Parse(input io.Reader) ([]Target, error) {
 		}
 	}
 
-	if !strings.EqualFold(protocol, "SSH2") && (protocol != "" || port == "" && identity == "") {
-		return nil, nil
-	}
-
-	if host == "" {
-		return nil, errors.New("SecureCRT SSH2 session has no hostname")
-	}
-
-	if port != "" {
-		number, err := strconv.ParseUint(port, 16, 16)
-		if err != nil || number == 0 {
-			return nil, fmt.Errorf("invalid SecureCRT SSH2 port %q", port)
+	if xshell {
+		if !strings.EqualFold(protocol, "ssh") && (protocol != "" || !hasSSHKey) {
+			return nil, nil
 		}
 
-		port = strconv.FormatUint(number, 10)
+		if host == "" {
+			return nil, errors.New("xshell SSH session has no hostname")
+		}
+
+		user = firstNonempty(user, connectionUser)
+	} else {
+		if !strings.EqualFold(protocol, "SSH2") && (protocol != "" || port == "" && identity == "") {
+			return nil, nil
+		}
+
+		if host == "" {
+			return nil, errors.New("SecureCRT SSH2 session has no hostname")
+		}
+
+		if port != "" {
+			number, err := strconv.ParseUint(port, 16, 16)
+			if err != nil || number == 0 {
+				return nil, fmt.Errorf("invalid SecureCRT SSH2 port %q", port)
+			}
+
+			port = strconv.FormatUint(number, 10)
+		}
 	}
 
 	options, err := targetOptions(host, user, port)
@@ -195,8 +232,12 @@ func (secureCRTFormat) Parse(input io.Reader) ([]Target, error) {
 	return []Target{{Name: uniqueName(nil, "", host), Options: options}}, nil
 }
 
-func (secureCRTFormat) Marshal(targets []Target) ([]byte, error) {
+func (format sessionINI) Marshal(targets []Target) ([]byte, error) {
 	if len(targets) != 1 || !representable(targets[0].Name) {
+		if format == "xshell" {
+			return nil, errors.New("an Xshell .xsh file requires exactly one concrete SSH target")
+		}
+
 		return nil, errors.New("a SecureCRT session INI requires exactly one concrete SSH target")
 	}
 
@@ -205,6 +246,12 @@ func (secureCRTFormat) Marshal(targets []Target) ([]byte, error) {
 	host, user, port, err := target.siteFields()
 	if err != nil {
 		return nil, err
+	}
+
+	if format == "xshell" {
+		text := fmt.Appendf(nil, "[CONNECTION]\r\nProtocol=SSH\r\nHost=%s\r\nPort=%d\r\n\r\n[CONNECTION:AUTHENTICATION]\r\nUserName=%s\r\n", host, port, user)
+
+		return textunicode.UTF16(textunicode.LittleEndian, textunicode.UseBOM).NewEncoder().Bytes(text)
 	}
 
 	output := fmt.Appendf(nil, "D:\"Is Session\"=00000001\r\nS:\"Protocol Name\"=SSH2\r\nS:\"Hostname\"=%s\r\nS:\"Username\"=%s\r\nD:\"[SSH2] Port\"=%08x\r\n", host, user, port)
@@ -229,78 +276,4 @@ func secureCRTIdentityPath(identity string) bool {
 	return path.IsAbs(identity) || strings.HasPrefix(identity, `\\`) ||
 		len(identity) > 3 && (identity[0]|32) >= 'a' && (identity[0]|32) <= 'z' &&
 			identity[1] == ':' && (identity[2] == '\\' || identity[2] == '/')
-}
-
-type xshellFormat struct{}
-
-func (xshellFormat) Parse(input io.Reader) ([]Target, error) {
-	text, err := readText(input)
-	if err != nil {
-		return nil, err
-	}
-
-	var section, protocol, host, user, connectionUser, port string
-
-	hasSSHKey := false
-
-	for raw := range strings.SplitSeq(text, "\n") {
-		line := strings.TrimSpace(raw)
-		if name, ok := iniSection(line); ok {
-			section = strings.ToLower(name)
-
-			continue
-		}
-
-		key, value, ok := strings.Cut(line, "=")
-		if !ok {
-			continue
-		}
-
-		value = strings.TrimSpace(value)
-
-		switch section + "/" + strings.ToLower(strings.TrimSpace(key)) {
-		case "connection/protocol":
-			protocol = value
-		case "connection/host":
-			host = value
-		case "connection/port":
-			port = value
-		case "connection/username":
-			connectionUser = value
-		case "connection:authentication/username", "authentication/username":
-			user = value
-		case "connection:authentication/privatekey", "authentication/privatekey":
-			hasSSHKey = hasSSHKey || value != ""
-		}
-	}
-
-	if !strings.EqualFold(protocol, "ssh") && (protocol != "" || !hasSSHKey) {
-		return nil, nil
-	}
-
-	if host == "" {
-		return nil, errors.New("xshell SSH session has no hostname")
-	}
-
-	options, err := targetOptions(host, firstNonempty(user, connectionUser), port)
-	if err != nil {
-		return nil, err
-	}
-
-	return []Target{{Name: uniqueName(nil, "", host), Options: options}}, nil
-}
-
-func (xshellFormat) Marshal(targets []Target) ([]byte, error) {
-	if len(targets) != 1 || !representable(targets[0].Name) {
-		return nil, errors.New("an Xshell .xsh file requires exactly one concrete SSH target")
-	}
-
-	host, user, port, err := targets[0].siteFields()
-	if err != nil {
-		return nil, err
-	}
-
-	text := fmt.Sprintf("[CONNECTION]\r\nProtocol=SSH\r\nHost=%s\r\nPort=%d\r\n\r\n[CONNECTION:AUTHENTICATION]\r\nUserName=%s\r\n", host, port, user)
-
-	return textunicode.UTF16(textunicode.LittleEndian, textunicode.UseBOM).NewEncoder().Bytes([]byte(text))
 }

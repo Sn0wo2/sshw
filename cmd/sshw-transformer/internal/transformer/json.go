@@ -39,10 +39,6 @@ func (jsonFormat) Marshal(targets []Target) ([]byte, error) {
 	}{Hosts: make([]host, 0, len(targets))}
 
 	for _, target := range targets {
-		if !representable(target.Name) {
-			continue
-		}
-
 		item := host{
 			Name:         target.Name,
 			Host:         cmp.Or(first(target.Options, "hostname"), target.Name),
@@ -371,10 +367,6 @@ func (electermFormat) Marshal(targets []Target) ([]byte, error) {
 	bookmarks := make([]bookmark, 0, len(targets))
 
 	for _, target := range targets {
-		if !representable(target.Name) {
-			continue
-		}
-
 		host, user, port, err := target.siteFields()
 		if err != nil {
 			return nil, err
@@ -422,10 +414,6 @@ func (finalShellFormat) Marshal(targets []Target) ([]byte, error) {
 	result := make([]connection, 0, len(targets))
 
 	for _, target := range targets {
-		if !representable(target.Name) {
-			continue
-		}
-
 		port, err := strconv.ParseUint(cmp.Or(first(target.Options, "port"), "22"), 10, 16)
 		if err != nil {
 			return nil, err

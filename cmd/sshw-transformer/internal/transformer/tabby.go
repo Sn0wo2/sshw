@@ -262,9 +262,7 @@ func (tabbyFormat) Marshal(targets []Target) ([]byte, error) {
 	names := make(map[string]struct{}, len(targets))
 
 	for _, target := range targets {
-		if representable(target.Name) {
-			names[target.Name] = struct{}{}
-		}
+		names[target.Name] = struct{}{}
 	}
 
 	document := struct {
@@ -273,10 +271,6 @@ func (tabbyFormat) Marshal(targets []Target) ([]byte, error) {
 	}{Version: 8, Profiles: make([]profile, 0, len(targets))}
 
 	for _, target := range targets {
-		if !representable(target.Name) {
-			continue
-		}
-
 		item := profile{ID: tabbyID(target.Name), Name: target.Name, Type: "ssh", Options: options{
 			Host:        cmp.Or(first(target.Options, "hostname"), target.Name),
 			User:        first(target.Options, "user"),
