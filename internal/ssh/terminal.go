@@ -5,9 +5,6 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
-	"strings"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/veynu/nodus"
 
@@ -32,7 +29,7 @@ func startTerminal(ctx *nodus.Context, cmd *exec.Cmd, size terminal.Size, rules 
 		return nil, err
 	}
 
-	s := &terminalSession{sender: sender{out: t}, rules: rules, output: diagnosticOutput{out: out}, pty: t}
+	s := &terminalSession{out: t, rules: rules, output: diagnosticOutput{out: out}, pty: t}
 	if notices {
 		s.notice = &notice{out: out}
 		s.output.out = s.notice
@@ -42,13 +39,9 @@ func startTerminal(ctx *nodus.Context, cmd *exec.Cmd, size terminal.Size, rules 
 }
 
 func (s *terminalSession) Write(p []byte) (int, error) {
-	if s.notice != nil {
-		_ = s.notice.Clear()
-	}
-
 	var err error
 	if s.rules != nil {
-		err = s.rules.Input(p, s.Send)
+		err = s.rules.Input(p, s.Send, s.notice.Clear)
 	} else {
 		err = s.Send(p)
 	}
@@ -67,7 +60,7 @@ func (s *terminalSession) drain(publish func([]byte)) (int, error) {
 			s.notice.mu.Lock()
 			defer s.notice.mu.Unlock()
 
-			if s.notice.clear() != nil || !utf8.ValidString(text) || strings.ContainsFunc(text, unicode.IsControl) {
+			if s.notice.clear() != nil {
 				return false
 			}
 

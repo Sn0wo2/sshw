@@ -39,6 +39,10 @@ func (n *notice) Write(p []byte) (int, error) {
 }
 
 func (n *notice) Clear() error {
+	if n == nil {
+		return nil
+	}
+
 	n.mu.Lock()
 	defer n.mu.Unlock()
 

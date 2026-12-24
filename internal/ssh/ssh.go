@@ -420,9 +420,7 @@ func (e *Execution) Run(interactive bool) (int, error) {
 
 			terminal.WatchSize(ctx, size, func(size terminal.Size) { _ = s.pty.Resize(size) })
 
-			if s.notice != nil {
-				defer func() { _ = s.notice.Clear() }()
-			}
+			defer func() { _ = s.notice.Clear() }()
 
 			go func() { _, _ = io.Copy(s, os.Stdin) }()
 

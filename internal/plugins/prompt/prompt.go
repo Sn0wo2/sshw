@@ -1,7 +1,9 @@
 package prompt
 
 import (
+	"bytes"
 	"errors"
+	"math/bits"
 	"slices"
 	"strconv"
 	"strings"
@@ -88,13 +90,37 @@ func (s *Session) Feed(p []byte, send func([]byte) error, hint func(string) bool
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	text, printed := s.strip(p)
+	for _, b := range p {
+		prev := s.state
+		if prev == parser.Utf8State {
+			s.utf8--
+			if s.utf8 == 0 {
+				s.state = parser.GroundState
+			}
+		} else {
+			if (prev == parser.SosStringState || prev == parser.PmStringState || prev == parser.ApcStringState) && b >= 0x80 && b != 0x9C {
+				continue
+			}
 
-	if printed {
-		s.pending = nil
+			state, action := parser.Table.Transition(prev, b)
+
+			s.state = state
+			if state == parser.Utf8State {
+				s.utf8 = bits.LeadingZeros8(^b) - 1
+			} else if action != parser.PrintAction && (action != parser.ExecuteAction || prev != parser.GroundState) {
+				continue
+			}
+		}
+
+		s.buffer = append(s.buffer, b)
+		if b > ' ' || b == '\n' || b == '\r' {
+			s.pending = nil
+		}
 	}
 
-	s.buffer = append(s.buffer, text...)
+	if s.pending != nil && hint != nil && s.pending.hint != "" {
+		hint(s.pending.hint)
+	}
 
 	for {
 		var (
@@ -119,17 +145,18 @@ func (s *Session) Feed(p []byte, send func([]byte) error, hint func(string) bool
 
 		s.buffer = s.buffer[match[1]:]
 
-		switch {
-		case !matched.Manual:
-			if s.submit(matched, send) && hint != nil && matched.hint != "" {
-				hint(matched.hint)
+		if matched.Manual {
+			if len(s.buffer) != 0 || matched.Name == "" || len(matched.triggers) == 0 {
+				continue
 			}
-		case len(s.buffer) == 0 && matched.Name != "" && len(matched.triggers) != 0:
-			s.pending = matched
 
-			if hint != nil && matched.hint != "" {
-				hint(matched.hint)
-			}
+			s.pending = matched
+		} else if !s.submit(matched, send) {
+			continue
+		}
+
+		if hint != nil && matched.hint != "" {
+			hint(matched.hint)
 		}
 	}
 
@@ -139,7 +166,7 @@ func (s *Session) Feed(p []byte, send func([]byte) error, hint func(string) bool
 	}
 }
 
-func (s *Session) Input(p []byte, send func([]byte) error) error {
+func (s *Session) Input(p []byte, send func([]byte) error, dismiss func() error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -148,9 +175,22 @@ func (s *Session) Input(p []byte, send func([]byte) error) error {
 	}
 
 	pending := s.pending
-	s.pending = nil
+	trigger := false
 
-	if pending != nil && pending.Active() && slices.Contains(pending.triggers, string(keys(p))) {
+	if pending != nil {
+		key, passive := keys(p)
+
+		trigger = pending.Active() && len(key) != 0 && slices.Contains(pending.triggers, string(key))
+		if passive && !trigger {
+			return send(p)
+		}
+
+		s.pending = nil
+	}
+
+	_ = dismiss()
+
+	if trigger {
 		s.submit(pending, send)
 
 		return nil
@@ -159,76 +199,19 @@ func (s *Session) Input(p []byte, send func([]byte) error) error {
 	return send(p)
 }
 
-// strip drops ANSI escape sequences from p so that patterns match the printed
-// text only; parser state persists across feeds, so sequences split between
-// chunks are dropped whole. The second result reports whether p contributed
-// new printable content, which means any prompt offered earlier has left the
-// screen.
-func (s *Session) strip(p []byte) ([]byte, bool) {
-	out := make([]byte, 0, len(p))
+func keys(p []byte) ([]byte, bool) {
+	passive := true
 
-	for _, b := range p {
-		if s.state == parser.Utf8State {
-			out = append(out, b)
-
-			s.utf8--
-			if s.utf8 > 0 {
-				continue
-			}
-
-			s.state = parser.GroundState
-
-			continue
-		}
-
-		// APC/PM/SOS payloads keep high bytes in-context like DCS strings;
-		// only C1 ST (0x9C) still terminates them.
-		if (s.state == parser.SosStringState || s.state == parser.PmStringState || s.state == parser.ApcStringState) && b >= 0x80 && b != 0x9C {
-			continue
-		}
-
-		prev := s.state
-		state, action := parser.Table.Transition(prev, b)
-		s.state = state
-
-		switch {
-		case state == parser.Utf8State:
-			switch {
-			case b >= 0xF0:
-				s.utf8 = 3
-			case b >= 0xE0:
-				s.utf8 = 2
-			default:
-				s.utf8 = 1
-			}
-
-			out = append(out, b)
-		case action == parser.PrintAction || action == parser.ExecuteAction && prev == parser.GroundState:
-			out = append(out, b)
-		}
+	if !bytes.Contains(p, []byte("\x1b[")) {
+		return p, false
 	}
 
-	return out, !s.blank(out)
-}
-
-func (s *Session) blank(p []byte) bool {
-	for _, b := range p {
-		if b > ' ' {
-			return false
-		}
-	}
-
-	return true
-}
-
-// keys projects p onto the characters the user pressed: win32 input mode
-// records yield their key character on unmodified presses, other bytes pass
-// through. Only trigger matching uses this; forwarding keeps p as-is.
-func keys(p []byte) []byte {
 	out := make([]byte, 0, len(p))
 
 	for i := 0; i < len(p); {
 		if p[i] != 0x1b || i+1 >= len(p) || p[i+1] != '[' {
+			passive = false
+
 			out = append(out, p[i])
 			i++
 
@@ -236,11 +219,20 @@ func keys(p []byte) []byte {
 		}
 
 		end := i + 2
+		if end < len(p) && strings.IndexByte("IOABCD", p[end]) >= 0 {
+			out = append(out, p[i:end+1]...)
+			i = end + 1
+
+			continue
+		}
+
 		for end < len(p) && p[end] >= 0x30 && p[end] <= 0x3b {
 			end++
 		}
 
 		if end >= len(p) || p[end] != '_' {
+			passive = false
+
 			out = append(out, p[i])
 			i++
 
@@ -248,22 +240,28 @@ func keys(p []byte) []byte {
 		}
 
 		fields := strings.Split(string(p[i+2:end]), ";")
-		if len(fields) >= 5 && fields[3] == "1" {
-			state, err := strconv.Atoi(fields[4])
+		if len(fields) < 5 || fields[3] != "0" && fields[3] != "1" {
+			return p, false
+		}
 
-			// state&0x1F: any Alt/Ctrl/Shift marks the press modified; lock
-			// keys like NumLock stay unmodified.
-			if err == nil && state&0x1F == 0 {
-				if code, err := strconv.Atoi(fields[2]); err == nil && code > 0 && code <= 0xffff {
-					out = utf8.AppendRune(out, rune(code))
-				}
+		if fields[3] == "1" {
+			state, stateErr := strconv.Atoi(fields[4])
+
+			code, codeErr := strconv.ParseUint(fields[2], 10, 16)
+			if stateErr != nil || codeErr != nil || fields[0] == "27" || code != 0 && state&0x1F != 0 {
+				return p, false
+			}
+
+			if code != 0 {
+				passive = false
+				out = utf8.AppendRune(out, rune(code))
 			}
 		}
 
 		i = end + 1
 	}
 
-	return out
+	return out, passive
 }
 
 func (s *Session) submit(rule *rule, send func([]byte) error) bool {
