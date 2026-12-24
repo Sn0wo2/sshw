@@ -212,7 +212,7 @@ func (f rdmFormat) Marshal(targets []Target) ([]byte, error) {
 
 		document.Connections = append(document.Connections, rdmConnection{
 			Name: target.Name, Kind: "SSHShell",
-			Terminal: &rdmTerminal{rdmAddress: rdmAddress{Host: host, UserName: user, HostPort: rdmValue(strconv.FormatUint(port, 10))}},
+			Terminal: &rdmTerminal{Host: host, UserName: user, HostPort: rdmValue(strconv.FormatUint(port, 10))},
 		})
 	}
 

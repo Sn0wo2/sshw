@@ -116,21 +116,17 @@ func parseJSONTargets(input io.Reader, wrappers []string, source string) ([]Targ
 	rows, ok := document.([]any)
 
 	if object, isObject := document.(map[string]any); isObject {
-		document = []any{object}
+		rows, ok = []any{object}, true
 
 		for _, key := range wrappers {
 			if wrapped, exists := object[key]; exists {
-				if _, isArray := wrapped.([]any); !isArray {
+				if rows, ok = wrapped.([]any); !ok {
 					return nil, fmt.Errorf("json import requires %s to be an array", key)
 				}
-
-				document = wrapped
 
 				break
 			}
 		}
-
-		rows, ok = document.([]any)
 
 		if groups, isGroups := object["groups"].([]any); isGroups && source == "termius" {
 			if len(rows) == 1 && object["hosts"] == nil && object["items"] == nil {
