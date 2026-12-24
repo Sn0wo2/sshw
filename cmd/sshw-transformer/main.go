@@ -8,8 +8,6 @@ import (
 	"strings"
 
 	"github.com/veynu/nodus"
-	"github.com/veynu/nodus/plugin"
-	"github.com/veynu/nodus/service"
 
 	"github.com/Sn0wo2/sshw/cmd/sshw-transformer/internal/transformer"
 )
@@ -55,36 +53,20 @@ For Tabby, adjust identity paths relative to the destination user's home directo
 	ctx := nodus.New(nodus.Options{ErrorHandler: handle})
 
 	err := func() error {
-		from, to := strings.ToLower(strings.TrimSpace(args[0])), strings.ToLower(strings.TrimSpace(args[1]))
-		manager := plugin.New(ctx)
+		var formats [2]transformer.Provider
 
-		for aliases, provider := range transformer.Formats {
-			names := strings.Fields(aliases)
-			if !slices.Contains(names, from) && !slices.Contains(names, to) {
-				continue
+		for i, arg := range args[:2] {
+			name := strings.ToLower(strings.TrimSpace(arg))
+			for aliases, provider := range transformer.Formats {
+				if slices.Contains(strings.Fields(aliases), name) {
+					formats[i] = provider
+
+					break
+				}
 			}
 
-			if err := manager.Register(names[0], plugin.Func(func(c *nodus.Context) error {
-				_, err := c.Provide(provider, service.Options{Names: names})
-
-				return err
-			})); err != nil {
-				return err
-			}
-
-			if err := manager.Enable(names[0]); err != nil {
-				return err
-			}
-		}
-
-		var formatsInUse [2]transformer.Provider
-
-		for i, name := range [2]string{from, to} {
-			var ok bool
-
-			formatsInUse[i], ok = ctx.Get[transformer.Provider](name)
-			if !ok || name == "" {
-				return fmt.Errorf("unsupported format %q (supported: %s)", args[i], supported())
+			if formats[i] == nil {
+				return fmt.Errorf("unsupported format %q (supported: %s)", arg, supported())
 			}
 		}
 
@@ -104,7 +86,7 @@ For Tabby, adjust identity paths relative to the destination user's home directo
 			}
 		}
 
-		output, err := transformer.Convert(ctx, formatsInUse[0], formatsInUse[1], input)
+		output, err := transformer.Convert(ctx, formats[0], formats[1], input)
 		if err != nil {
 			return err
 		}
