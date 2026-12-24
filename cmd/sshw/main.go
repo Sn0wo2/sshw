@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -232,12 +233,12 @@ func main() {
 		ctx.Set(ssh.Binary, override)
 		ctx.Set(ssh.Mode, reconnect)
 
+		if _, err := ctx.Provide[config.Activate](load); err != nil {
+			return 1, err
+		}
+
 		if program != nil || dispatch == "scp" {
 			if _, err := ctx.Provide[ssh.ResolvePath](sshPath); err != nil {
-				return 1, err
-			}
-
-			if _, err := ctx.Provide[config.Activate](load); err != nil {
 				return 1, err
 			}
 
@@ -451,9 +452,7 @@ three seconds. Detaching leaves the shell open.`,
 			return 1, err
 		}
 
-		if executable == "" {
-			executable = "ssh"
-		}
+		executable = cmp.Or(executable, "ssh")
 
 		if host, _ := sshArgs.Destination(); host == "" {
 			if reconnect != "" {
@@ -461,10 +460,6 @@ three seconds. Detaching leaves the shell open.`,
 			}
 
 			return ssh.RunNative(ctx, exec.Command(executable, sshArgs...)) //nolint:gosec // G204: runs the selected OpenSSH client.
-		}
-
-		if _, err := ctx.Provide[config.Activate](load); err != nil {
-			return 1, err
 		}
 
 		return session.RunInteractive(ctx.With(ssh.Binary, executable))
