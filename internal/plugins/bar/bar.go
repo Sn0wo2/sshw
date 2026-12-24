@@ -164,35 +164,47 @@ func (b *Bar) Collect(ctx context.Context, key string, exec func(context.Context
 
 		return b.run(ctx, func() (string, error) {
 			if !owner {
-				locked, err := collector.TryLock()
+				var err error
+
+				owner, err = collector.TryLock()
 				if err != nil {
 					return "", err
 				}
-
-				owner = locked
 			}
 
+			var text string
+
+			lockCtx := ctx
+
 			if owner {
-				text := sample()
+				text = sample()
 
-				locked, err := snapshot.TryLockContext(ctx, wait)
-				if err != nil {
-					return "", err
-				}
+				var cancel context.CancelFunc
 
-				if locked {
-					_ = os.WriteFile(path, []byte(text), 0o600)
-					_ = snapshot.Unlock()
-				}
+				lockCtx, cancel = context.WithTimeout(ctx, b.timeout)
+				defer cancel()
+			}
 
+			locked, err := snapshot.TryLockContext(lockCtx, wait)
+			if owner && errors.Is(err, context.DeadlineExceeded) {
 				return text, nil
 			}
 
-			if locked, err := snapshot.TryLockContext(ctx, wait); err != nil || !locked {
+			if err != nil {
 				return "", err
 			}
 
+			if !locked {
+				return text, nil
+			}
+
 			defer func() { _ = snapshot.Unlock() }()
+
+			if owner {
+				_ = os.WriteFile(path, []byte(text), 0o600)
+
+				return text, nil
+			}
 
 			info, err := os.Stat(path)
 			if err == nil && time.Since(info.ModTime()) <= b.interval+b.timeout {
