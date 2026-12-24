@@ -80,7 +80,6 @@ type copier struct {
 	*Transfer
 
 	src, dst endpoint
-	progress *progress
 }
 
 //nolint:maintidx // single-use helpers are inlined into this entry point.
@@ -736,11 +735,23 @@ func (t *Transfer) Run(ctx *nodus.Context) (int, error) {
 				total += f.info.Size()
 			}
 
-			prog := &progress{out: c.ErrOut, live: c.Live, files: len(pending), total: total, start: time.Now()}
-			c.progress = prog
+			start := time.Now()
+
+			var (
+				transferred, completed atomic.Int64
+				displayMu              sync.Mutex
+			)
+
+			clearProgress := func() {
+				if c.Live {
+					displayMu.Lock()
+					_, _ = fmt.Fprint(c.ErrOut, "\r\x1b[K")
+					displayMu.Unlock()
+				}
+			}
 
 			var display *nodus.Context
-			if prog.live {
+			if c.Live {
 				display = ctx.Fork()
 				_ = display.Go(func(ctx context.Context) error {
 					ticker := time.NewTicker(200 * time.Millisecond)
@@ -751,25 +762,25 @@ func (t *Transfer) Run(ctx *nodus.Context) (int, error) {
 						case <-ctx.Done():
 							return nil
 						case <-ticker.C:
-							prog.mu.Lock()
+							displayMu.Lock()
 
-							done, elapsed := prog.done.Load(), time.Since(prog.start)
+							done, elapsed := transferred.Load(), time.Since(start)
 							rate := float64(done) / max(elapsed.Seconds(), 0.001)
 							percent, eta := 100.0, "--:--"
 
-							if prog.total > 0 {
-								percent = float64(done) * 100 / float64(prog.total)
+							if total > 0 {
+								percent = float64(done) * 100 / float64(total)
 							}
 
-							if rate > 0 && done < prog.total {
-								remaining := time.Duration(float64(prog.total-done) / rate * float64(time.Second))
+							if rate > 0 && done < total {
+								remaining := time.Duration(float64(total-done) / rate * float64(time.Second))
 								eta = fmt.Sprintf("%02d:%02d", int(remaining.Minutes()), int(remaining.Seconds())%60)
 							}
 
-							_, _ = fmt.Fprintf(prog.out, "\r\x1b[K%d/%d files  %s / %s  %5.1f%%  %s/s  ETA %s",
-								prog.completed.Load(), prog.files, formatBytes(done), formatBytes(prog.total), percent, formatBytes(int64(rate)), eta)
+							_, _ = fmt.Fprintf(c.ErrOut, "\r\x1b[K%d/%d files  %s / %s  %5.1f%%  %s/s  ETA %s",
+								completed.Load(), len(pending), formatBytes(done), formatBytes(total), percent, formatBytes(int64(rate)), eta)
 
-							prog.mu.Unlock()
+							displayMu.Unlock()
 						}
 					}
 				})
@@ -976,7 +987,7 @@ func (t *Transfer) Run(ctx *nodus.Context) (int, error) {
 					}
 
 					if !staging && offset == size && offset != 0 {
-						c.progress.done.Add(offset)
+						transferred.Add(offset)
 
 						return checkLocalSize()
 					}
@@ -997,7 +1008,7 @@ func (t *Transfer) Run(ctx *nodus.Context) (int, error) {
 						defer func() { err = errors.Join(err, out.Close()) }()
 					}
 
-					c.progress.done.Add(offset)
+					transferred.Add(offset)
 
 					retainPartial = staging && o.Resume && seed == ""
 
@@ -1006,7 +1017,7 @@ func (t *Transfer) Run(ctx *nodus.Context) (int, error) {
 					}
 
 					if local != nil {
-						n, err := io.Copy(out, &meterReader{SectionReader: io.NewSectionReader(local, offset, size-offset), ctx: ctx, p: c.progress})
+						n, err := io.Copy(out, &meterReader{SectionReader: io.NewSectionReader(local, offset, size-offset), ctx: ctx, done: &transferred})
 						if err != nil {
 							return err
 						}
@@ -1022,7 +1033,7 @@ func (t *Transfer) Run(ctx *nodus.Context) (int, error) {
 						return err
 					}
 
-					_, err = io.Copy(&meterWriter{w: out, ctx: ctx, p: c.progress}, in)
+					_, err = io.Copy(&meterWriter{w: out, ctx: ctx, done: &transferred}, in)
 
 					return err
 				}(); err != nil {
@@ -1216,7 +1227,7 @@ func (t *Transfer) Run(ctx *nodus.Context) (int, error) {
 				running--
 
 				if r.err == nil {
-					c.progress.completed.Add(1)
+					completed.Add(1)
 
 					continue
 				}
@@ -1226,7 +1237,8 @@ func (t *Transfer) Run(ctx *nodus.Context) (int, error) {
 					fatal = errors.Join(fatal, terminal)
 				}
 
-				c.progress.clear()
+				clearProgress()
+
 				_ = utils.HandleError(ctx, utils.WarningError{Message: "copy failed", Fields: []caelum.Field{caelum.String("file", c.dst.display(r.file.dst)), caelum.Err(r.err)}})
 			}
 
@@ -1258,12 +1270,12 @@ func (t *Transfer) Run(ctx *nodus.Context) (int, error) {
 			if display != nil {
 				_ = display.Close()
 
-				prog.clear()
+				clearProgress()
 			}
 
-			elapsed := time.Since(prog.start)
-			summary := fmt.Sprintf("%d/%d files, %s in %s (%s/s)", prog.completed.Load(), prog.files, formatBytes(prog.done.Load()),
-				elapsed.Round(time.Millisecond), formatBytes(int64(float64(prog.done.Load())/max(elapsed.Seconds(), 0.001))))
+			elapsed := time.Since(start)
+			summary := fmt.Sprintf("%d/%d files, %s in %s (%s/s)", completed.Load(), len(pending), formatBytes(transferred.Load()),
+				elapsed.Round(time.Millisecond), formatBytes(int64(float64(transferred.Load())/max(elapsed.Seconds(), 0.001))))
 
 			if !c.Options.Quiet {
 				_, _ = fmt.Fprintln(c.ErrOut, summary)
@@ -1407,10 +1419,10 @@ func (c *copier) lookup(name string, group bool) (int, error) {
 		return 0, fmt.Errorf("%s exceeds %d bytes", database, limit)
 	}
 
-	for line := range strings.Lines(string(data)) {
-		fields := strings.Split(strings.TrimSpace(line), ":")
-		if len(fields) > 2 && fields[0] == name {
-			return strconv.Atoi(fields[2])
+	for line := range bytes.Lines(data) {
+		fields := bytes.SplitN(bytes.TrimSpace(line), []byte(":"), 4)
+		if len(fields) > 2 && string(fields[0]) == name {
+			return strconv.Atoi(string(fields[2]))
 		}
 	}
 
@@ -1456,8 +1468,8 @@ func accessTime(info fs.FileInfo) time.Time {
 type meterReader struct {
 	*io.SectionReader
 
-	ctx context.Context //nolint:containedctx
-	p   *progress
+	ctx  context.Context //nolint:containedctx
+	done *atomic.Int64
 }
 
 func (m *meterReader) Read(b []byte) (int, error) {
@@ -1466,15 +1478,15 @@ func (m *meterReader) Read(b []byte) (int, error) {
 	}
 
 	n, err := m.SectionReader.Read(b)
-	m.p.done.Add(int64(n))
+	m.done.Add(int64(n))
 
 	return n, err
 }
 
 type meterWriter struct {
-	w   io.Writer
-	ctx context.Context //nolint:containedctx
-	p   *progress
+	w    io.Writer
+	ctx  context.Context //nolint:containedctx
+	done *atomic.Int64
 }
 
 func (m *meterWriter) Write(b []byte) (int, error) {
@@ -1483,34 +1495,11 @@ func (m *meterWriter) Write(b []byte) (int, error) {
 	}
 
 	n, err := m.w.Write(b)
-	if m.p != nil {
-		m.p.done.Add(int64(n))
+	if m.done != nil {
+		m.done.Add(int64(n))
 	}
 
 	return n, err
-}
-
-type progress struct {
-	out       io.Writer
-	live      bool
-	files     int
-	total     int64
-	start     time.Time
-	done      atomic.Int64
-	completed atomic.Int64
-
-	mu sync.Mutex
-}
-
-func (p *progress) clear() {
-	if !p.live {
-		return
-	}
-
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	_, _ = fmt.Fprint(p.out, "\r\x1b[K")
 }
 
 func formatBytes(n int64) string {
