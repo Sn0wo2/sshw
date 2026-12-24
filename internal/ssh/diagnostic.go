@@ -23,19 +23,15 @@ func (d *diagnosticOutput) Write(p []byte) (int, error) {
 	}
 	const prefix = "ssh: Could not resolve hostname "
 	n := 0
-	for len(p) != 0 {
-		end := bytes.IndexByte(p, '\n') + 1
-		if end == 0 {
-			end = len(p)
-		}
-		line := p[:end]
-		p = p[end:]
+
+	for line := range bytes.Lines(p) {
+		end := len(line)
 		complete := line[len(line)-1] == '\n'
 		buffered := len(d.pending)
 		unchanged := buffered + end
-		if !d.bypass && (len(d.pending) != 0 || bytes.HasPrefix([]byte(prefix), line[:min(len(line), len(prefix))])) {
+		if !d.bypass && (buffered != 0 || bytes.HasPrefix([]byte(prefix), line[:min(len(line), len(prefix))])) {
 			d.pending = append(d.pending, line...)
-			if len(d.pending) <= 8192 && string(d.pending[:min(len(d.pending), len(prefix))]) == prefix[:min(len(d.pending), len(prefix))] {
+			if len(d.pending) <= 8192 && bytes.HasPrefix([]byte(prefix), d.pending[:min(len(d.pending), len(prefix))]) {
 				if !complete {
 					n += end
 					continue
