@@ -95,13 +95,11 @@ func Start(ctx *nodus.Context, cmd *exec.Cmd, size Size) (*Terminal, error) {
 	}
 
 	t.process.Dir, t.process.Env, t.process.SysProcAttr = cmd.Dir, cmd.Env, cmd.SysProcAttr
-	if err := t.Resize(size); err != nil {
-		_ = p.Close()
-
-		return nil, err
+	if err = t.Resize(size); err == nil {
+		err = t.process.Start()
 	}
 
-	if err := t.process.Start(); err != nil {
+	if err != nil {
 		_ = p.Close()
 
 		return nil, err
