@@ -149,13 +149,12 @@ func start(connected ssh.Connected, notice io.Writer) (*share, error) {
 			defer close(drained)
 			defer func() { _ = conn.Close() }()
 
-			var (
-				length  [2]byte
-				dropped bool
-			)
+			var length, end [2]byte
 
 			for p := range chunks {
-				if dropped = p == nil || len(p) >= droppedOutput; dropped {
+				if p == nil || len(p) >= droppedOutput {
+					binary.BigEndian.PutUint16(end[:], droppedOutput)
+
 					break
 				}
 
@@ -169,14 +168,8 @@ func start(connected ssh.Connected, notice io.Writer) (*share, error) {
 				}
 			}
 
-			clear(length[:])
-
-			if dropped {
-				binary.BigEndian.PutUint16(length[:], droppedOutput)
-			}
-
 			_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
-			_, _ = conn.Write(length[:])
+			_, _ = conn.Write(end[:])
 		}()
 
 		var buf [4096]byte
